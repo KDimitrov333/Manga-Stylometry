@@ -27,9 +27,9 @@ TARGETS = {
         "primary": ["Chainsaw Man", "Fire Punch"],
         "secondary": ["Tatsuki Fujimoto Short Story Collection", "Look Back"],
     },
-    "Takeshi Obata": {
-        "primary": ["Death Note", "Bakuman"],
-        "secondary": ["Platinum End"],
+    "Naoki Urasawa": {
+        "primary": ["Monster", "20th Century Boys"],
+        "secondary": ["Pluto", "Billy Bat"],
     },
     "Yusuke Murata": {
         "primary": ["One-Punch Man", "Eyeshield 21"],
