@@ -98,10 +98,15 @@ def download_chapter(client, chapter_info, chapter_dir, log):
             continue
 
         if is_too_small(img):
+            print(f"      FILTERED [resolution]: {img.shape[1]}x{img.shape[0]} (min={min(img.shape[0], img.shape[1])})")
             pages_filtered += 1
             continue
 
         if is_colored_page(img):
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+            sv = float(np.var(hsv[:, :, 1]))
+            hv = float(np.var(hsv[:, :, 0]))
+            print(f"      FILTERED [chroma]: {img.shape[1]}x{img.shape[0]} sat_var={sv:.0f} hue_var={hv:.0f}")
             pages_filtered += 1
             continue
 
