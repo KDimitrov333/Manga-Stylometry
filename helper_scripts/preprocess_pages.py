@@ -5,64 +5,17 @@ import cv2
 import numpy as np
 
 from config import (
-    BUBBLE_MIN_AREA,
-    BUBBLE_SOLIDITY_MIN,
-    BUBBLE_INTENSITY_THRESH,
-    INPAINT_RADIUS,
     PATCH_SIZE,
     PATCH_STRIDE,
     PATCH_MEAN_MAX,
     PATCH_MEAN_MIN,
     PATCH_STD_MIN,
-    PATCH_INPAINT_MAX_RATIO,
     RAW_DIR,
     PROCESSED_DIR,
 )
 
 
-def detect_bubbles(img):
-    _, thresh = cv2.threshold(img, BUBBLE_INTENSITY_THRESH, 255, cv2.THRESH_BINARY)
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-    mask = np.zeros_like(img)
-
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < BUBBLE_MIN_AREA:
-            continue
-
-        hull = cv2.convexHull(contour)
-        hull_area = cv2.contourArea(hull)
-        if hull_area == 0:
-            continue
-        solidity = area / hull_area
-        if solidity < BUBBLE_SOLIDITY_MIN:
-            continue
-
-        x, y, w, h = cv2.boundingRect(contour)
-        aspect = w / h if h > 0 else 0
-        if aspect < 0.3 or aspect > 3.0:
-            continue
-
-        cv2.drawContours(mask, [contour], -1, 255, -1)
-
-    kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.dilate(mask, kernel, iterations=1)
-
-    return mask
-
-
-def inpaint_bubbles(img):
-    mask = detect_bubbles(img)
-
-    if np.sum(mask) == 0:
-        return img, mask
-
-    inpainted = cv2.inpaint(img, mask, INPAINT_RADIUS, cv2.INPAINT_TELEA)
-    return inpainted, mask
-
-
-def extract_patches(img, mask):
+def extract_patches(img):
     h, w = img.shape[:2]
     patches = []
 
@@ -72,24 +25,18 @@ def extract_patches(img, mask):
     for row_idx, y in enumerate(row_positions):
         for col_idx, x in enumerate(col_positions):
             patch_img = img[y:y + PATCH_SIZE, x:x + PATCH_SIZE]
-            patch_mask = mask[y:y + PATCH_SIZE, x:x + PATCH_SIZE]
-            patches.append((patch_img, patch_mask, row_idx, col_idx))
+            patches.append((patch_img, row_idx, col_idx))
 
     return patches
 
 
-def is_patch_valid(patch, patch_mask):
+def is_patch_valid(patch):
     mean = float(np.mean(patch))
     if mean > PATCH_MEAN_MAX or mean < PATCH_MEAN_MIN:
         return False
 
     std = float(np.std(patch))
     if std < PATCH_STD_MIN:
-        return False
-
-    total_pixels = patch_mask.shape[0] * patch_mask.shape[1]
-    inpaint_pixels = np.count_nonzero(patch_mask)
-    if inpaint_pixels / total_pixels > PATCH_INPAINT_MAX_RATIO:
         return False
 
     return True
@@ -102,11 +49,10 @@ def process_page(src_path, out_dir, series, chapter, page):
     if img is None:
         return stats
 
-    inpainted, mask = inpaint_bubbles(img)
-    patches = extract_patches(inpainted, mask)
+    patches = extract_patches(img)
     stats["extracted"] = len(patches)
 
-    for patch_img, patch_mask, row, col in patches:
+    for patch_img, row, col in patches:
         filename = f"{series}_{chapter}_{page}_r{row:02d}_c{col:02d}.png"
         out_path = os.path.join(out_dir, filename)
 
@@ -114,7 +60,7 @@ def process_page(src_path, out_dir, series, chapter, page):
             stats["skipped"] += 1
             continue
 
-        if not is_patch_valid(patch_img, patch_mask):
+        if not is_patch_valid(patch_img):
             stats["filtered"] += 1
             continue
 
@@ -181,9 +127,8 @@ def main():
             img = cv2.imread(filepath, cv2.IMREAD_GRAYSCALE)
             if img is None:
                 continue
-            inpainted, mask = inpaint_bubbles(img)
-            patches = extract_patches(inpainted, mask)
-            valid = sum(1 for p, m, r, c in patches if is_patch_valid(p, m))
+            patches = extract_patches(img)
+            valid = sum(1 for p, r, c in patches if is_patch_valid(p))
             artist_stats[artist_name]["extracted"] += len(patches)
             artist_stats[artist_name]["saved"] += valid
             artist_stats[artist_name]["filtered"] += len(patches) - valid
