@@ -91,6 +91,25 @@ def load_splits(splits_path):
     return split_data["train"], split_data["val"], split_data["test"]
 
 
+class Tee:
+    """Duplicate stdout to a file."""
+    def __init__(self, filepath):
+        self.file = open(filepath, "w")
+        self.stdout = sys.stdout
+
+    def write(self, data):
+        self.stdout.write(data)
+        self.file.write(data)
+
+    def flush(self):
+        self.stdout.flush()
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+        sys.stdout = self.stdout
+
+
 def main():
     # Device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -113,6 +132,11 @@ def main():
 
     os.makedirs(checkpoint_dir, exist_ok=True)
     os.makedirs(runs_dir, exist_ok=True)
+
+    # Tee stdout to a log file
+    log_path = os.path.join(runs_dir, f"log_{int(time.time())}.txt")
+    tee = Tee(log_path)
+    sys.stdout = tee
 
     # Seed for reproducibility
     random.seed(seed)
@@ -385,6 +409,9 @@ def main():
         cls_acc = 100.0 * test_class_correct[cls_idx] / test_class_total[cls_idx] if test_class_total[cls_idx] > 0 else 0
         print(f"    {classes[cls_idx]}: {cls_acc:.1f}%")
     print()
+
+    print(f"  Full log saved to {log_path}")
+    tee.close()
 
 
 if __name__ == "__main__":
