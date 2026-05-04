@@ -74,14 +74,13 @@ def deduplicate_chapters(chapters):
     best_per_number = {}
     for ch in chapters:
         num = ch["attributes"]["chapter"]
-        # Handle one-shots or unnumbered chapters
         if num is None:
-            num = "1" 
-            
+            continue
+
         pages = ch["attributes"].get("pages", 0) or 0
         if pages == 0:
             continue
-            
+
         if num not in best_per_number or pages > best_per_number[num]["attributes"].get("pages", 0):
             best_per_number[num] = ch
 
