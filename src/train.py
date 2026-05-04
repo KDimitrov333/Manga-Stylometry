@@ -241,10 +241,24 @@ def main():
     # AMP setup (BF16 on Blackwell, no scaler needed)
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
-    # Training state
+    # Resume support
+    resume_path = os.path.join(checkpoint_dir, "resume.pth")
+    start_epoch = 0
     best_val_loss = float("inf")
     patience_counter = 0
     run_log = []
+
+    if os.path.exists(resume_path):
+        print("Resuming from checkpoint...\n")
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state"])
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+        start_epoch = ckpt["epoch"]
+        best_val_loss = ckpt["best_val_loss"]
+        patience_counter = ckpt["patience_counter"]
+        run_log = ckpt["run_log"]
+        print(f"  Resumed at epoch {start_epoch + 1}, best val loss: {best_val_loss:.4f}\n")
 
     print(f"Start training on {device}")
     if device.type == "cuda":
@@ -254,7 +268,7 @@ def main():
 
     start_time = time.time()
 
-    for epoch in range(epochs):
+    for epoch in range(start_epoch, epochs):
         # Training
         model.train()
         running_loss = 0.0
@@ -354,6 +368,17 @@ def main():
             print(f"  Early stopping triggered at epoch {epoch+1}\n")
             break
 
+        # Save resume checkpoint
+        torch.save({
+            "epoch": epoch + 1,
+            "model_state": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
+            "best_val_loss": best_val_loss,
+            "patience_counter": patience_counter,
+            "run_log": run_log,
+        }, resume_path)
+
         scheduler.step()
         current_lr = optimizer.param_groups[0]["lr"]
         print(f"  Learning rate for next epoch: {current_lr:.6f}\n")
@@ -363,6 +388,10 @@ def main():
     print(f"\nTraining complete in {total_time/60:.2f} minutes")
     print(f"  Best val loss: {best_val_loss:.4f}")
     print(f"  Best checkpoint: {checkpoint_dir}/best_manga_cnn.pth\n")
+
+    # Remove resume checkpoint (training finished)
+    if os.path.exists(resume_path):
+        os.remove(resume_path)
 
     # Save run log
     run_log_path = os.path.join(runs_dir, f"run_{int(time.time())}.json")
