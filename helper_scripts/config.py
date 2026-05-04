@@ -22,7 +22,7 @@ TARGETS = {
     "Kentaro Miura": {
         "author_id": "5863578d-4e4f-4b57-b64d-1dd45a893cb0",
         "primary": ["Berserk"],
-        "secondary": ["Gigantomakhia", "Duranki", "Japan"],
+        "secondary": ["Duranki"],
     },
     "Tatsuki Fujimoto": {
         "author_id": "f85a5b93-3c87-4c61-9032-07ceacbb9e64",
