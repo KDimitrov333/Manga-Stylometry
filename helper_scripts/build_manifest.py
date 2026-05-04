@@ -15,20 +15,32 @@ from config import (
 from api_client import MangaDexClient
 
 
-def search_manga(client, title):
-    data = client.get("/manga", params={"title": title, "limit": 5})
+def search_manga(client, title, author_id=None):
+    # Try with author filter first
+    params = {"title": title, "limit": 10}
+    if author_id:
+        # We try author and artist separately to ensure we don't miss anything due to AND logic
+        for role in ["authors[]", "artists[]"]:
+            search_params = params.copy()
+            search_params[role] = [author_id]
+            data = client.get("/manga", params=search_params)
+            if data and data.get("data"):
+                # Return the first one that matches the title
+                for entry in data["data"]:
+                    titles = entry["attributes"]["title"]
+                    alt_titles = entry["attributes"].get("altTitles", [])
+                    all_titles = [t.lower() for t in titles.values()]
+                    for alt in alt_titles:
+                        all_titles.extend([t.lower() for t in alt.values()])
+                    if title.lower() in all_titles:
+                        return entry["id"]
+                # Fallback to first if no exact title match but author matches
+                return data["data"][0]["id"]
+
+    # Fallback to general search
+    data = client.get("/manga", params=params)
     if not data or not data.get("data"):
         return None
-    # Find best match — prefer exact title match
-    for entry in data["data"]:
-        titles = entry["attributes"]["title"]
-        alt_titles = entry["attributes"].get("altTitles", [])
-        all_titles = list(titles.values())
-        for alt in alt_titles:
-            all_titles.extend(alt.values())
-        if title.lower() in [t.lower() for t in all_titles]:
-            return entry["id"]
-    # Fallback to first result
     return data["data"][0]["id"]
 
 
@@ -43,6 +55,7 @@ def fetch_all_chapters(client, manga_id):
             "offset": offset,
             "order[chapter]": "asc",
             "contentRating[]": ["safe", "suggestive", "erotica", "pornographic"],
+            # Removed language filter to maximize chapter availability
         }
         data = client.get(f"/manga/{manga_id}/feed", params=params)
         if not data or not data.get("data"):
@@ -51,7 +64,7 @@ def fetch_all_chapters(client, manga_id):
         chapters.extend(data["data"])
         total = data.get("total", 0)
         offset += limit
-        if offset >= total:
+        if offset >= total or offset >= 10000:
             break
 
     return chapters
@@ -61,9 +74,14 @@ def deduplicate_chapters(chapters):
     best_per_number = {}
     for ch in chapters:
         num = ch["attributes"]["chapter"]
+        # Handle one-shots or unnumbered chapters
         if num is None:
-            continue
+            num = "1" 
+            
         pages = ch["attributes"].get("pages", 0) or 0
+        if pages == 0:
+            continue
+            
         if num not in best_per_number or pages > best_per_number[num]["attributes"].get("pages", 0):
             best_per_number[num] = ch
 
@@ -71,7 +89,7 @@ def deduplicate_chapters(chapters):
     def sort_key(ch):
         num = ch["attributes"]["chapter"]
         try:
-            return float(num)
+            return float(num) if num else 1.0
         except (ValueError, TypeError):
             return float("inf")
 
@@ -179,11 +197,12 @@ def build_manifest():
         print(f"{'='*50}")
 
         all_series = series_config["primary"] + series_config["secondary"]
+        author_id = series_config.get("author_id")
         series_data = {}
 
         for title in all_series:
             print(f"\n  Searching: {title}")
-            manga_id = search_manga(client, title)
+            manga_id = search_manga(client, title, author_id=author_id)
             if not manga_id:
                 print(f"  [!] Not found: {title}")
                 continue

@@ -41,6 +41,10 @@ class MangaDexClient:
 
             # 4xx (not 429) — don't retry
             print(f"  [!] Client error {response.status_code} on {path}")
+            try:
+                print(f"      Body: {response.json()}")
+            except:
+                print(f"      Body: {response.text}")
             return None
 
         print(f"  [!] Failed after {RETRY_MAX} attempts: {path}")
