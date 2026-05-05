@@ -165,103 +165,6 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir, bat
     return results
 
 
-
-def run_occlusion(model, dataset, test_indices, classes, device, results_dir,
-                  patch_size=64, stride=32, num_samples=4):
-    print("=" * 60)
-    print("OCCLUSION SENSITIVITY")
-    print("=" * 60 + "\n")
-
-    occ_dir = os.path.join(results_dir, "occlusion")
-    os.makedirs(occ_dir, exist_ok=True)
-
-    val_transform = transforms.Compose([
-        transforms.Grayscale(num_output_channels=1),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5], std=[0.5])
-    ])
-    eval_dataset = torchvision.datasets.ImageFolder(root=dataset.root, transform=val_transform)
-
-    # Collect high-confidence correct predictions per class
-    class_samples = {i: [] for i in range(len(classes))}
-
-    with torch.no_grad():
-        for idx in test_indices:
-            if all(len(v) >= num_samples for v in class_samples.values()):
-                break
-
-            img, label = eval_dataset[idx]
-            img_input = img.unsqueeze(0).to(device)
-            output = model(img_input)
-            probs = F.softmax(output, dim=1)
-            pred = output.argmax(1).item()
-            conf = probs[0, pred].item()
-
-            if pred == label and len(class_samples[label]) < num_samples:
-                class_samples[label].append((idx, conf))
-
-    for cls in class_samples:
-        class_samples[cls] = sorted(class_samples[cls], key=lambda x: -x[1])[:num_samples]
-
-    # Generate occlusion maps
-    # Gray value in normalized space: (0.5 - 0.5) / 0.5 = 0.0
-    occlude_value = 0.0
-    img_size = 512
-    map_size = (img_size - patch_size) // stride + 1
-
-    for cls_idx, samples in class_samples.items():
-        for i, (idx, base_conf) in enumerate(samples):
-            img, label = eval_dataset[idx]
-            img_input = img.unsqueeze(0).to(device)
-
-            sensitivity_map = np.zeros((map_size, map_size))
-
-            with torch.no_grad():
-                for row in range(map_size):
-                    for col in range(map_size):
-                        occluded = img_input.clone()
-                        y = row * stride
-                        x = col * stride
-                        occluded[:, :, y:y+patch_size, x:x+patch_size] = occlude_value
-
-                        output = model(occluded)
-                        probs = F.softmax(output, dim=1)
-                        conf_drop = base_conf - probs[0, cls_idx].item()
-                        sensitivity_map[row, col] = conf_drop
-
-            # Resize to full image
-            sensitivity_resized = cv2.resize(sensitivity_map, (img_size, img_size),
-                                            interpolation=cv2.INTER_LINEAR)
-
-            # Original image (denormalize)
-            orig = img.squeeze().cpu().numpy()
-            orig = (orig * 0.5 + 0.5)
-            orig = np.clip(orig, 0, 1)
-
-            # Save side-by-side
-            fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-
-            axes[0].imshow(orig, cmap="gray", vmin=0, vmax=1)
-            axes[0].set_title(f"{classes[cls_idx]} (conf={base_conf:.3f})")
-            axes[0].axis("off")
-
-            axes[1].imshow(orig, cmap="gray", vmin=0, vmax=1)
-            im = axes[1].imshow(sensitivity_resized, cmap="hot", alpha=0.5,
-                                vmin=0, vmax=max(sensitivity_resized.max(), 0.01))
-            axes[1].set_title("Occlusion Sensitivity (64x64, stride 32)")
-            axes[1].axis("off")
-
-            plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04, label="Confidence drop")
-            plt.tight_layout()
-            save_path = os.path.join(occ_dir, f"{classes[cls_idx]}_{i}.png")
-            plt.savefig(save_path, dpi=150)
-            plt.close()
-
-        print(f"  {classes[cls_idx]}: {len(samples)} samples saved")
-
-    print(f"\n  Saved to {occ_dir}/\n")
-
-
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -305,7 +208,6 @@ def main():
     # Run evaluations
     run_confusion_matrix(model, test_loader, classes, device, results_dir)
     run_ablation(model, dataset, test_indices, classes, device, results_dir)
-    run_occlusion(model, dataset, test_indices, classes, device, results_dir)
 
     print("=" * 60)
     print("EVALUATION COMPLETE")
