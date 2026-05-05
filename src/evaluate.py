@@ -165,28 +165,16 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir, bat
     return results
 
 
-def run_gradcam(model, dataset, test_indices, classes, device, results_dir, num_samples=4):
+
+def run_occlusion(model, dataset, test_indices, classes, device, results_dir,
+                  patch_size=64, stride=32, num_samples=4):
     print("=" * 60)
-    print("GRAD-CAM")
+    print("OCCLUSION SENSITIVITY")
     print("=" * 60 + "\n")
 
-    gradcam_dir = os.path.join(results_dir, "gradcam")
-    os.makedirs(gradcam_dir, exist_ok=True)
+    occ_dir = os.path.join(results_dir, "occlusion")
+    os.makedirs(occ_dir, exist_ok=True)
 
-    target_layer = model.conv5b
-    activations = {}
-    gradients = {}
-
-    def forward_hook(module, input, output):
-        activations["value"] = output
-
-    def backward_hook(module, grad_input, grad_output):
-        gradients["value"] = grad_output[0]
-
-    handle_fwd = target_layer.register_forward_hook(forward_hook)
-    handle_bwd = target_layer.register_full_backward_hook(backward_hook)
-
-    # Collect high-confidence correct predictions per class
     val_transform = transforms.Compose([
         transforms.Grayscale(num_output_channels=1),
         transforms.ToTensor(),
@@ -194,6 +182,7 @@ def run_gradcam(model, dataset, test_indices, classes, device, results_dir, num_
     ])
     eval_dataset = torchvision.datasets.ImageFolder(root=dataset.root, transform=val_transform)
 
+    # Collect high-confidence correct predictions per class
     class_samples = {i: [] for i in range(len(classes))}
 
     with torch.no_grad():
@@ -211,33 +200,38 @@ def run_gradcam(model, dataset, test_indices, classes, device, results_dir, num_
             if pred == label and len(class_samples[label]) < num_samples:
                 class_samples[label].append((idx, conf))
 
-    # Sort by confidence, keep top num_samples
     for cls in class_samples:
         class_samples[cls] = sorted(class_samples[cls], key=lambda x: -x[1])[:num_samples]
 
-    # Generate Grad-CAM for each sample
-    model.eval()
+    # Generate occlusion maps
+    # Gray value in normalized space: (0.5 - 0.5) / 0.5 = 0.0
+    occlude_value = 0.0
+    img_size = 512
+    map_size = (img_size - patch_size) // stride + 1
+
     for cls_idx, samples in class_samples.items():
-        for i, (idx, conf) in enumerate(samples):
+        for i, (idx, base_conf) in enumerate(samples):
             img, label = eval_dataset[idx]
             img_input = img.unsqueeze(0).to(device)
-            img_input.requires_grad_(True)
 
-            output = model(img_input)
-            model.zero_grad()
-            output[0, cls_idx].backward()
+            sensitivity_map = np.zeros((map_size, map_size))
 
-            grads = gradients["value"]
-            acts = activations["value"]
+            with torch.no_grad():
+                for row in range(map_size):
+                    for col in range(map_size):
+                        occluded = img_input.clone()
+                        y = row * stride
+                        x = col * stride
+                        occluded[:, :, y:y+patch_size, x:x+patch_size] = occlude_value
 
-            weights = grads.mean(dim=(2, 3), keepdim=True)
-            cam = (weights * acts).sum(dim=1, keepdim=True)
-            cam = F.relu(cam)
-            cam = F.interpolate(cam, size=(512, 512), mode="bilinear", align_corners=False)
-            cam = cam.squeeze().cpu().detach().numpy()
+                        output = model(occluded)
+                        probs = F.softmax(output, dim=1)
+                        conf_drop = base_conf - probs[0, cls_idx].item()
+                        sensitivity_map[row, col] = conf_drop
 
-            if cam.max() > 0:
-                cam = cam / cam.max()
+            # Resize to full image
+            sensitivity_resized = cv2.resize(sensitivity_map, (img_size, img_size),
+                                            interpolation=cv2.INTER_LINEAR)
 
             # Original image (denormalize)
             orig = img.squeeze().cpu().numpy()
@@ -248,24 +242,24 @@ def run_gradcam(model, dataset, test_indices, classes, device, results_dir, num_
             fig, axes = plt.subplots(1, 2, figsize=(10, 5))
 
             axes[0].imshow(orig, cmap="gray", vmin=0, vmax=1)
-            axes[0].set_title(f"{classes[cls_idx]} (conf={conf:.3f})")
+            axes[0].set_title(f"{classes[cls_idx]} (conf={base_conf:.3f})")
             axes[0].axis("off")
 
             axes[1].imshow(orig, cmap="gray", vmin=0, vmax=1)
-            axes[1].imshow(cam, cmap="jet", alpha=0.4)
-            axes[1].set_title("Grad-CAM (conv5b)")
+            im = axes[1].imshow(sensitivity_resized, cmap="hot", alpha=0.5,
+                                vmin=0, vmax=max(sensitivity_resized.max(), 0.01))
+            axes[1].set_title("Occlusion Sensitivity (64x64, stride 32)")
             axes[1].axis("off")
 
+            plt.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04, label="Confidence drop")
             plt.tight_layout()
-            save_path = os.path.join(gradcam_dir, f"{classes[cls_idx]}_{i}.png")
+            save_path = os.path.join(occ_dir, f"{classes[cls_idx]}_{i}.png")
             plt.savefig(save_path, dpi=150)
             plt.close()
 
         print(f"  {classes[cls_idx]}: {len(samples)} samples saved")
 
-    handle_fwd.remove()
-    handle_bwd.remove()
-    print(f"\n  Saved to {gradcam_dir}/\n")
+    print(f"\n  Saved to {occ_dir}/\n")
 
 
 def main():
@@ -311,7 +305,7 @@ def main():
     # Run evaluations
     run_confusion_matrix(model, test_loader, classes, device, results_dir)
     run_ablation(model, dataset, test_indices, classes, device, results_dir)
-    run_gradcam(model, dataset, test_indices, classes, device, results_dir)
+    run_occlusion(model, dataset, test_indices, classes, device, results_dir)
 
     print("=" * 60)
     print("EVALUATION COMPLETE")
