@@ -7,31 +7,31 @@ class MangaCNN(nn.Module):
     def __init__(self, num_classes=4):
         super(MangaCNN, self).__init__()
 
-        # Block 1 (1 -> 16 channels, 512 -> 256 spatial)
+        # Block 1
         self.conv1a = nn.Conv2d(1, 16, kernel_size=3, padding=1)
         self.bn1a = nn.BatchNorm2d(16)
         self.conv1b = nn.Conv2d(16, 16, kernel_size=3, padding=1)
         self.bn1b = nn.BatchNorm2d(16)
 
-        # Block 2 (16 -> 32 channels, 256 -> 128 spatial)
+        # Block 2
         self.conv2a = nn.Conv2d(16, 32, kernel_size=3, padding=1)
         self.bn2a = nn.BatchNorm2d(32)
         self.conv2b = nn.Conv2d(32, 32, kernel_size=3, padding=1)
         self.bn2b = nn.BatchNorm2d(32)
 
-        # Block 3 (32 -> 64 channels, 128 -> 64 spatial)
+        # Block 3
         self.conv3a = nn.Conv2d(32, 64, kernel_size=3, padding=1)
         self.bn3a = nn.BatchNorm2d(64)
         self.conv3b = nn.Conv2d(64, 64, kernel_size=3, padding=1)
         self.bn3b = nn.BatchNorm2d(64)
 
-        # Block 4 (64 -> 128 channels, 64 -> 32 spatial)
+        # Block 4
         self.conv4a = nn.Conv2d(64, 128, kernel_size=3, padding=1)
         self.bn4a = nn.BatchNorm2d(128)
         self.conv4b = nn.Conv2d(128, 128, kernel_size=3, padding=1)
         self.bn4b = nn.BatchNorm2d(128)
 
-        # Block 5 (128 -> 256 channels, 32 -> 16 spatial)
+        # Block 5
         self.conv5a = nn.Conv2d(128, 256, kernel_size=3, padding=1)
         self.bn5a = nn.BatchNorm2d(256)
         self.conv5b = nn.Conv2d(256, 256, kernel_size=3, padding=1)
@@ -40,7 +40,7 @@ class MangaCNN(nn.Module):
         # Pooling
         self.pool = nn.MaxPool2d(2, 2)
 
-        # GAP + Classifier
+        # GAP and Classifier
         self.gap = nn.AdaptiveAvgPool2d((1, 1))
         self.fc = nn.Linear(256, num_classes)
 
@@ -76,12 +76,3 @@ class MangaCNN(nn.Module):
         x = self.fc(x)
 
         return x
-
-
-if __name__ == "__main__":
-    model = MangaCNN()
-    test_input = torch.randn(2, 1, 512, 512)
-    output = model(test_input)
-    print(f"Output shape: {output.shape}")
-    total_params = sum(p.numel() for p in model.parameters())
-    print(f"Total parameters: {total_params:,}")

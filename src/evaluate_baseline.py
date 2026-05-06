@@ -29,10 +29,6 @@ def load_model(checkpoint_path, num_classes, device):
 
 
 def run_confusion_matrix(model, test_loader, classes, device, results_dir):
-    print("=" * 60)
-    print("CONFUSION MATRIX (ResNet-18)")
-    print("=" * 60 + "\n")
-
     num_classes = len(classes)
     matrix = np.zeros((num_classes, num_classes), dtype=int)
 
@@ -41,34 +37,25 @@ def run_confusion_matrix(model, test_loader, classes, device, results_dir):
             inputs, labels = inputs.to(device), labels.to(device)
             outputs = model(inputs)
             _, predicted = outputs.max(1)
-
             for t, p in zip(labels, predicted):
                 matrix[t.item()][p.item()] += 1
 
-    # Print matrix
-    header = "True \\ Pred".ljust(16) + "".join(c[:10].ljust(12) for c in classes)
+    # Print
+    print("Confusion Matrix:")
+    header = "".ljust(14) + "".join(c[:10].ljust(12) for c in classes)
     print(header)
-    print("-" * len(header))
     for i, row in enumerate(matrix):
-        line = classes[i][:14].ljust(16) + "".join(str(v).ljust(12) for v in row)
-        print(line)
-    print()
+        print(classes[i][:12].ljust(14) + "".join(str(v).ljust(12) for v in row))
 
-    # Per-class precision and recall
-    print("Per-class metrics:")
     for i in range(num_classes):
         tp = matrix[i][i]
-        row_sum = matrix[i].sum()
-        col_sum = matrix[:, i].sum()
-        recall = 100.0 * tp / row_sum if row_sum > 0 else 0
-        precision = 100.0 * tp / col_sum if col_sum > 0 else 0
+        recall = 100.0 * tp / matrix[i].sum()
+        precision = 100.0 * tp / matrix[:, i].sum()
         print(f"  {classes[i]}: Precision={precision:.1f}%, Recall={recall:.1f}%")
-    print()
 
-    # Save heatmap
+    # Save plot
     fig, ax = plt.subplots(figsize=(8, 6))
-    im = ax.imshow(matrix, cmap="Blues")
-
+    ax.imshow(matrix, cmap="Blues")
     ax.set_xticks(range(num_classes))
     ax.set_yticks(range(num_classes))
     ax.set_xticklabels(classes, rotation=45, ha="right")
@@ -82,11 +69,11 @@ def run_confusion_matrix(model, test_loader, classes, device, results_dir):
             color = "white" if matrix[i, j] > matrix.max() / 2 else "black"
             ax.text(j, i, str(matrix[i, j]), ha="center", va="center", color=color)
 
-    plt.colorbar(im)
+    plt.colorbar(ax.images[0])
     plt.tight_layout()
     plt.savefig(os.path.join(results_dir, "confusion_matrix_resnet18.png"), dpi=150)
     plt.close()
-    print(f"  Saved to {results_dir}/confusion_matrix_resnet18.png\n")
+    print(f"Saved: {results_dir}/confusion_matrix_resnet18.png\n")
 
 
 class GaussianBlur:
@@ -102,11 +89,8 @@ class GaussianBlur:
         return Image.fromarray(blurred)
 
 
-def run_ablation(model, dataset, test_indices, classes, device, results_dir, batch_size=32, num_workers=4):
-    print("=" * 60)
-    print("LOW-PASS FILTER ABLATION (ResNet-18)")
-    print("=" * 60 + "\n")
-
+def run_ablation(model, dataset, test_indices, classes, device, results_dir):
+    print("Low-Pass Filter Ablation:")
     sigmas = [0, 1, 2, 3, 5, 7, 10, 15]
     results = {}
 
@@ -120,11 +104,10 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir, bat
 
         blur_dataset = torchvision.datasets.ImageFolder(root=dataset.root, transform=blur_transform)
         blur_subset = Subset(blur_dataset, test_indices)
-        blur_loader = DataLoader(blur_subset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+        blur_loader = DataLoader(blur_subset, batch_size=32, shuffle=False, num_workers=4)
 
         correct = 0
         total = 0
-
         with torch.no_grad():
             for inputs, labels in blur_loader:
                 inputs, labels = inputs.to(device), labels.to(device)
@@ -137,11 +120,8 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir, bat
         results[sigma] = acc
         print(f"  sigma={sigma:>2d}  accuracy={acc:.2f}%")
 
-    print()
-
     # Save JSON
-    ablation_path = os.path.join(results_dir, "ablation_resnet18.json")
-    with open(ablation_path, "w") as f:
+    with open(os.path.join(results_dir, "ablation_resnet18.json"), "w") as f:
         json.dump(results, f, indent=2)
 
     # Plot
@@ -157,37 +137,29 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir, bat
     plt.tight_layout()
     plt.savefig(os.path.join(results_dir, "ablation_resnet18.png"), dpi=150)
     plt.close()
-    print(f"  Saved to {results_dir}/ablation_resnet18.json and {results_dir}/ablation_resnet18.png\n")
-
-    return results
+    print(f"Saved: {results_dir}/ablation_resnet18.json, {results_dir}/ablation_resnet18.png\n")
 
 
 def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Paths
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
     splits_path = os.path.join(project_root, "data", "splits.json")
     checkpoint_path = os.path.join(project_root, "checkpoints", "best_resnet18.pth")
     results_dir = os.path.join(project_root, "results")
-
     os.makedirs(results_dir, exist_ok=True)
 
-    print(f"Evaluation (ResNet-18) on {device}\n")
-
-    # Dataset
+    # Dataset and splits
     val_transform = transforms.Compose([
         transforms.Grayscale(num_output_channels=1),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5], std=[0.5])
     ])
-
     dataset = torchvision.datasets.ImageFolder(root=processed_dir, transform=val_transform)
     classes = dataset.classes
     num_classes = len(classes)
 
-    # Load splits
     with open(splits_path, "r") as f:
         split_data = json.load(f)
     test_indices = split_data["test"]
@@ -195,20 +167,11 @@ def main():
     test_subset = Subset(dataset, test_indices)
     test_loader = DataLoader(test_subset, batch_size=32, shuffle=False, num_workers=4)
 
-    print(f"  Classes: {classes}")
-    print(f"  Test samples: {len(test_indices)}\n")
+    print(f"Evaluating ResNet-18 on {device}, {len(test_indices)} test samples\n")
 
-    # Model
     model = load_model(checkpoint_path, num_classes, device)
-    print(f"  Loaded checkpoint: {checkpoint_path}\n")
-
-    # Run evaluations
     run_confusion_matrix(model, test_loader, classes, device, results_dir)
     run_ablation(model, dataset, test_indices, classes, device, results_dir)
-
-    print("=" * 60)
-    print("EVALUATION COMPLETE")
-    print("=" * 60)
 
 
 if __name__ == "__main__":
