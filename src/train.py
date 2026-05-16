@@ -2,6 +2,8 @@ import os
 import sys
 import json
 import random
+import argparse
+import time
 from collections import Counter
 
 import torch
@@ -13,7 +15,7 @@ import torchvision.transforms as transforms
 from PIL import ImageFile
 
 sys.path.insert(0, os.path.dirname(__file__))
-from model import MangaCNN
+from model import MangaCNN, MangaResNet
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -62,6 +64,11 @@ def generate_splits(dataset, splits_path, seed=42):
 
 
 def main():
+    start_setup = time.time()
+    parser = argparse.ArgumentParser(description="Train Manga Stylometry Model")
+    parser.add_argument("--model", type=str, default="cnn", choices=["cnn", "resnet"], help="Model architecture")
+    args = parser.parse_args()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # Hyperparameters
@@ -79,6 +86,9 @@ def main():
     splits_path = os.path.join(project_root, "data", "splits.json")
     checkpoint_dir = os.path.join(project_root, "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)
+
+    checkpoint_filename = "best_manga_cnn.pth" if args.model == "cnn" else "best_manga_resnet.pth"
+    checkpoint_path = os.path.join(checkpoint_dir, checkpoint_filename)
 
     random.seed(seed)
     torch.manual_seed(seed)
@@ -135,9 +145,13 @@ def main():
                              num_workers=num_workers, pin_memory=True, persistent_workers=True)
 
     # Model
-    model = MangaCNN(num_classes=num_classes).to(device)
+    if args.model == "resnet":
+        model = MangaResNet(num_classes=num_classes).to(device)
+    else:
+        model = MangaCNN(num_classes=num_classes).to(device)
+
     total_params = sum(p.numel() for p in model.parameters())
-    print(f"Parameters: {total_params:,}")
+    print(f"Model: {args.model.upper()} | Parameters: {total_params:,}")
 
     # RTX 5050 optimization: torch.compile with reduce-overhead mode
     if device.type == "cuda":
@@ -153,9 +167,15 @@ def main():
     best_val_loss = float("inf")
     patience_counter = 0
 
+    setup_duration = time.time() - start_setup
+    print(f"Setup complete in {setup_duration:.2f}s (Data loading, Model init, Compile)")
     print(f"Training on {device} | Batch size: {batch_size}, LR: {lr}, Epochs: {epochs}")
 
+    total_train_start = time.time()
+    epoch_times = []
+
     for epoch in range(epochs):
+        epoch_start = time.time()
         # Training
         model.train()
         correct = 0
@@ -223,8 +243,8 @@ def main():
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), os.path.join(checkpoint_dir, "best_manga_cnn.pth"))
-            print(" - Saved best model")
+            torch.save(model.state_dict(), checkpoint_path)
+            print(f" - Saved best model to {checkpoint_filename}")
         else:
             patience_counter += 1
 
@@ -234,13 +254,30 @@ def main():
 
         scheduler.step()
 
+        epoch_duration = time.time() - epoch_start
+        epoch_times.append(epoch_duration)
+        print(f"Epoch duration: {epoch_duration:.2f}s")
+
+    total_train_duration = time.time() - total_train_start
+    avg_epoch_time = sum(epoch_times) / len(epoch_times) if epoch_times else 0
+
+    print("\n" + "="*30)
+    print("TRAINING SUMMARY")
+    print(f"Total Training Time: {total_train_duration/60:.2f} minutes")
+    print(f"Average Epoch Time: {avg_epoch_time:.2f}s")
+    print("="*30)
+
     # Test evaluation
     print("\nEvaluating on test set")
-    best_state = torch.load(os.path.join(checkpoint_dir, "best_manga_cnn.pth"), map_location=device, weights_only=True)
+    best_state = torch.load(checkpoint_path, map_location=device, weights_only=True)
     # Strip torch.compile prefix from state dict keys
     clean_state = {k.replace("_orig_mod.", ""): v for k, v in best_state.items()}
 
-    eval_model = MangaCNN(num_classes=num_classes).to(device)
+    if args.model == "resnet":
+        eval_model = MangaResNet(num_classes=num_classes).to(device)
+    else:
+        eval_model = MangaCNN(num_classes=num_classes).to(device)
+
     eval_model.load_state_dict(clean_state)
     eval_model.eval()
 

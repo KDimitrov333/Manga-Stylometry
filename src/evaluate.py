@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import argparse
 
 import numpy as np
 import cv2
@@ -14,15 +15,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.insert(0, os.path.dirname(__file__))
-from model import MangaCNN
+from model import MangaCNN, MangaResNet
 
 
-def load_model(checkpoint_path, num_classes, device):
+def load_model(checkpoint_path, num_classes, model_type, device):
     state = torch.load(checkpoint_path, map_location=device, weights_only=True)
     # Strip torch.compile prefix from state dict keys
     clean_state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
 
-    model = MangaCNN(num_classes=num_classes).to(device)
+    if model_type == "resnet":
+        model = MangaResNet(num_classes=num_classes).to(device)
+    else:
+        model = MangaCNN(num_classes=num_classes).to(device)
+    
     model.load_state_dict(clean_state)
     model.eval()
     return model
@@ -141,12 +146,19 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Evaluate Manga Stylometry Model")
+    parser.add_argument("--model", type=str, default="cnn", choices=["cnn", "resnet"], help="Model architecture")
+    args = parser.parse_args()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     processed_dir = os.path.join(project_root, "data", "processed")
     splits_path = os.path.join(project_root, "data", "splits.json")
-    checkpoint_path = os.path.join(project_root, "checkpoints", "best_manga_cnn.pth")
+    
+    checkpoint_filename = "best_manga_cnn.pth" if args.model == "cnn" else "best_manga_resnet.pth"
+    checkpoint_path = os.path.join(project_root, "checkpoints", checkpoint_filename)
+    
     results_dir = os.path.join(project_root, "results")
     os.makedirs(results_dir, exist_ok=True)
 
@@ -167,9 +179,9 @@ def main():
     test_subset = Subset(dataset, test_indices)
     test_loader = DataLoader(test_subset, batch_size=32, shuffle=False, num_workers=4)
 
-    print(f"Evaluating custom CNN on {device}, {len(test_indices)} test samples\n")
+    print(f"Evaluating {args.model.upper()} on {device}, {len(test_indices)} test samples\n")
 
-    model = load_model(checkpoint_path, num_classes, device)
+    model = load_model(checkpoint_path, num_classes, args.model, device)
     run_confusion_matrix(model, test_loader, classes, device, results_dir)
     run_ablation(model, dataset, test_indices, classes, device, results_dir)
 
