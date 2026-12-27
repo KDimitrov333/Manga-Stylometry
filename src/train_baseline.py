@@ -1,17 +1,15 @@
-import os
-import sys
 import json
+import os
 import random
 from collections import Counter
 
 import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
 import torchvision
-import torchvision.transforms as transforms
-from torchvision.models import resnet18, ResNet18_Weights
 from PIL import ImageFile
+from torch import nn, optim
+from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
+from torchvision import transforms
+from torchvision.models import ResNet18_Weights, resnet18
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -34,6 +32,7 @@ def main():
     splits_path = os.path.join(project_root, "data", "splits.json")
     checkpoint_dir = os.path.join(project_root, "checkpoints")
     os.makedirs(checkpoint_dir, exist_ok=True)
+    checkpoint_path = os.path.join(checkpoint_dir, "best_resnet18.pth")
 
     random.seed(seed)
     torch.manual_seed(seed)
@@ -63,7 +62,7 @@ def main():
     print(f"Classes: {classes}, Total samples: {len(full_dataset)}")
 
     # Load existing split
-    with open(splits_path, "r") as f:
+    with open(splits_path) as f:
         split_data = json.load(f)
     train_indices, val_indices, test_indices = split_data["train"], split_data["val"], split_data["test"]
     print(f"Train: {len(train_indices)}, Val: {len(val_indices)}, Test: {len(test_indices)}")
@@ -77,15 +76,21 @@ def main():
     class_counts = Counter(train_labels)
     class_weights = {cls: 1.0 / count for cls, count in class_counts.items()}
     sample_weights = [class_weights[label] for label in train_labels]
-    sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+    if sample_weights:
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+    else:
+        sampler = None
 
     # DataLoaders
     train_loader = DataLoader(train_dataset, batch_size=batch_size, sampler=sampler,
-                              num_workers=num_workers, pin_memory=True, persistent_workers=True)  # RTX 5050 optimization
+                              num_workers=num_workers, pin_memory=(device.type == "cuda"),
+                              persistent_workers=(num_workers > 0))  # RTX 5050 optimization
     val_loader = DataLoader(val_subset, batch_size=batch_size, shuffle=False,
-                            num_workers=num_workers, pin_memory=True, persistent_workers=True)
+                            num_workers=num_workers, pin_memory=(device.type == "cuda"),
+                            persistent_workers=(num_workers > 0))
     test_loader = DataLoader(test_subset, batch_size=batch_size, shuffle=False,
-                             num_workers=num_workers, pin_memory=True, persistent_workers=True)
+                             num_workers=num_workers, pin_memory=(device.type == "cuda"),
+                             persistent_workers=(num_workers > 0))
 
     # ResNet-18 with modified input (grayscale) and output (4 classes)
     model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1)
@@ -104,6 +109,7 @@ def main():
     use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     best_val_loss = float("inf")
+    checkpoint_saved = False
     patience_counter = 0
 
     print(f"Training on {device} | Batch size: {batch_size}, LR: {lr}, Epochs: {epochs}")
@@ -133,7 +139,7 @@ def main():
             total += labels.size(0)
             correct += predicted.eq(labels).sum().item()
 
-        train_acc = 100.0 * correct / total
+        train_acc = 100.0 * correct / total if total > 0 else 0.0
 
         # Validation
         model.eval()
@@ -164,8 +170,8 @@ def main():
                     if label == pred:
                         class_correct[label.item()] += 1
 
-        val_loss /= len(val_loader)
-        val_acc = 100.0 * val_correct / val_total
+        val_loss = val_loss / len(val_loader) if len(val_loader) > 0 else float("inf")
+        val_acc = 100.0 * val_correct / val_total if val_total > 0 else 0.0
 
         print(f"Epoch {epoch+1}/{epochs} | Train Acc: {train_acc:.2f}%, Val Loss: {val_loss:.4f}, Val Acc: {val_acc:.2f}%")
         for cls_idx in range(num_classes):
@@ -176,7 +182,8 @@ def main():
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), os.path.join(checkpoint_dir, "best_resnet18.pth"))
+            torch.save(model.state_dict(), checkpoint_path)
+            checkpoint_saved = True
             print(" - Saved best model")
         else:
             patience_counter += 1
@@ -189,7 +196,11 @@ def main():
 
     # Test evaluation
     print("\nEvaluating on test set...")
-    best_state = torch.load(os.path.join(checkpoint_dir, "best_resnet18.pth"), map_location=device, weights_only=True)
+    if not checkpoint_saved or not os.path.exists(checkpoint_path):
+        print(f"No checkpoint saved during training ({checkpoint_path}); skipping test evaluation.")
+        return
+
+    best_state = torch.load(checkpoint_path, map_location=device, weights_only=True)
 
     eval_model = resnet18()
     eval_model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
@@ -215,6 +226,10 @@ def main():
                 test_class_total[label.item()] += 1
                 if label == pred:
                     test_class_correct[label.item()] += 1
+
+    if test_total == 0:
+        print("Test Accuracy: N/A (empty test set)")
+        return
 
     test_acc = 100.0 * test_correct / test_total
     print(f"Test Accuracy: {test_acc:.2f}%")

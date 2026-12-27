@@ -1,0 +1,58 @@
+data:
+  raw_dir: "data/raw"
+  processed_dir: "data/processed_v2"
+  target_height: 1440
+  patch_size: 512
+  stride: 384
+  max_patches_per_page: 12
+  min_page_dim: 800
+  max_aspect_ratio: 2.2
+  patch_mean_min: 15.0
+  patch_mean_max: 240.0
+  patch_std_min: 10.0
+
+train:
+  seed: 42
+  batch_size: 32
+  epochs: 15
+  patience: 4
+  lr: 0.001
+  weight_decay: 0.01
+  num_workers: 6
+  bf16: true
+  label_smoothing: 0.05
+
+augmentations:
+  horizontal_flip_p: 0.5
+  rotation_degrees: 5.0
+  scale_jitter: [0.9, 1.1]
+  gamma_range: [0.85, 1.15]
+  contrast_range: [0.85, 1.15]
+  gamma_contrast_p: 0.5
+  jpeg_p: 0.7
+  jpeg_min_q: 65
+  jpeg_max_q: 95
+
+splits:
+  exclude_from_train:
+    - "Duranki"
+  cross_series_holdout:
+    Kentaro_Miura:
+      - "Giganto_Maxia"
+    Naoki_Urasawa:
+      - "Pluto"
+      - "20th_Century_Boys"
+    Tatsuki_Fujimoto:
+      - "Fire_Punch"
+      - "Tatsuki_Fujimoto_Short_Story_Collection"
+    Yusuke_Murata:
+      - "Eyeshield_21"
+    Takehiko_Inoue:
+      - "Real"
+    Junji_Ito:
+      - "Tomie"
+      - "Hellstar_Remina"
+    Makoto_Yukimura:
+      - "Planetes"
+    Hirohiko_Araki:
+      - "JoJolion"

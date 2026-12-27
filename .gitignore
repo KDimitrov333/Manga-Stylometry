@@ -1,8 +1,8 @@
 data/
-docs/superpowers/
 .venv/
 __pycache__/
 .pytest_cache/
 checkpoints/
 runs/
 results/
+*.egg-info/

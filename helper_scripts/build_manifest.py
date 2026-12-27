@@ -1,18 +1,17 @@
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
+from api_client import MangaDexClient
 from config import (
-    API_BASE,
+    CHROMA_THRESHOLD,
     DATA_DIR,
     MANIFEST_PATH,
-    TARGET_PAGES_PER_ARTIST,
-    TEMPORAL_BANDS,
-    TARGETS,
     MIN_RESOLUTION,
-    CHROMA_THRESHOLD,
+    TARGET_PAGES_PER_ARTIST,
+    TARGETS,
+    TEMPORAL_BANDS,
 )
-from api_client import MangaDexClient
 
 
 def search_manga(client, title, author_id=None):
@@ -81,14 +80,18 @@ def deduplicate_chapters(chapters):
         if pages == 0:
             continue
 
-        if num not in best_per_number or pages > best_per_number[num]["attributes"].get("pages", 0):
+        if num not in best_per_number or pages > (
+            best_per_number[num]["attributes"].get("pages") or 0
+        ):
             best_per_number[num] = ch
 
     # Sort by chapter number (numeric where possible)
     def sort_key(ch):
-        num = ch["attributes"]["chapter"]
+        num = ch["attributes"].get("chapter")
+        if num is None or (isinstance(num, str) and not num.strip()):
+            return float("inf")
         try:
-            return float(num) if num else 1.0
+            return float(num)
         except (ValueError, TypeError):
             return float("inf")
 
@@ -96,7 +99,9 @@ def deduplicate_chapters(chapters):
 
 
 def sample_chapters_by_band(chapters, target_pages, bands=3):
-    if not chapters:
+    if bands <= 0:
+        raise ValueError(f"bands must be positive, got {bands}")
+    if not chapters or target_pages <= 0:
         return []
 
     total_available = len(chapters)
@@ -131,6 +136,9 @@ def sample_chapters_by_band(chapters, target_pages, bands=3):
 
 
 def allocate_page_budget(series_info, total_budget):
+    if total_budget <= 0:
+        return {name: 0 for name in series_info}
+
     # Primary series split the majority; secondary fills remainder
     primary = {k: v for k, v in series_info.items() if v["is_primary"]}
     secondary = {k: v for k, v in series_info.items() if not v["is_primary"]}
@@ -162,12 +170,14 @@ def allocate_page_budget(series_info, total_budget):
             else:
                 allocations[name] = 0
 
-    # Redistribute any unused budget back to primary
+    # Redistribute any unused budget to uncapped primary first, then secondary
     used = sum(allocations.values())
     remaining = total_budget - used
-    if remaining > 0 and primary:
-        for name in primary:
-            can_add = series_info[name]["available_pages"] - allocations[name]
+    if remaining > 0:
+        for name in list(primary) + list(secondary):
+            can_add = max(0, series_info[name]["available_pages"] - allocations[name])
+            if can_add <= 0:
+                continue
             add = min(remaining, can_add)
             allocations[name] += add
             remaining -= add
@@ -180,7 +190,7 @@ def allocate_page_budget(series_info, total_budget):
 def build_manifest():
     client = MangaDexClient()
     manifest = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "config": {
             "target_pages_per_artist": TARGET_PAGES_PER_ARTIST,
             "bands": TEMPORAL_BANDS,
@@ -268,7 +278,7 @@ def build_manifest():
         json.dump(manifest, f, indent=2)
 
     print(f"\n\nManifest written to {MANIFEST_PATH}")
-    print(f"Summary:")
+    print("Summary:")
     for artist, entry in manifest["artists"].items():
         print(f"  {artist}: {entry['actual_total_pages']} pages across {len(entry['series'])} series")
 

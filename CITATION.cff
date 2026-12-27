@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software or research in academic or technical work, please cite it as below."
+authors:
+  - family-names: Dimitrov
+    given-names: Kaloyan
+    affiliation: "ILLC, University of Amsterdam"
+title: "Manga-Stylometry: High-Frequency Spatial Stylometry for Manga Authorship Attribution"
+version: 1.0.0
+date-released: 2026-05-16
+url: "https://github.com/KDimitrov333/Manga-Stylometry"
+license: MIT
+keywords:
+  - "computer-vision"
+  - "stylometry"
+  - "pytorch"
+  - "cnn"
+  - "resnet"
+  - "ablation-study"
+  - "manga"

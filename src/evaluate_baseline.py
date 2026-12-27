@@ -1,17 +1,17 @@
-import os
-import sys
 import json
+import os
 
-import numpy as np
 import cv2
-import torch
-import torch.nn as nn
-import torchvision
-import torchvision.transforms as transforms
-from torchvision.models import resnet18
-from torch.utils.data import DataLoader, Subset
-from PIL import Image
 import matplotlib
+import numpy as np
+import torch
+import torchvision
+from PIL import Image
+from torch import nn
+from torch.utils.data import DataLoader, Subset
+from torchvision import transforms
+from torchvision.models import resnet18
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -26,6 +26,20 @@ def load_model(checkpoint_path, num_classes, device):
     model = model.to(device)
     model.eval()
     return model
+
+
+def compute_class_metrics(matrix):
+    """Return per-class (precision, recall) percentages with zero-division guards."""
+    num_classes = len(matrix)
+    metrics = []
+    for i in range(num_classes):
+        tp = float(matrix[i][i])
+        row_sum = float(sum(matrix[i]))
+        col_sum = float(sum(matrix[r][i] for r in range(num_classes)))
+        recall = 100.0 * tp / row_sum if row_sum > 0 else 0.0
+        precision = 100.0 * tp / col_sum if col_sum > 0 else 0.0
+        metrics.append((precision, recall))
+    return metrics
 
 
 def run_confusion_matrix(model, test_loader, classes, device, results_dir):
@@ -47,14 +61,11 @@ def run_confusion_matrix(model, test_loader, classes, device, results_dir):
     for i, row in enumerate(matrix):
         print(classes[i][:12].ljust(14) + "".join(str(v).ljust(12) for v in row))
 
-    for i in range(num_classes):
-        tp = matrix[i][i]
-        recall = 100.0 * tp / matrix[i].sum()
-        precision = 100.0 * tp / matrix[:, i].sum()
+    for i, (precision, recall) in enumerate(compute_class_metrics(matrix)):
         print(f"  {classes[i]}: Precision={precision:.1f}%, Recall={recall:.1f}%")
 
     # Save plot
-    fig, ax = plt.subplots(figsize=(8, 6))
+    _fig, ax = plt.subplots(figsize=(8, 6))
     ax.imshow(matrix, cmap="Blues")
     ax.set_xticks(range(num_classes))
     ax.set_yticks(range(num_classes))
@@ -78,6 +89,8 @@ def run_confusion_matrix(model, test_loader, classes, device, results_dir):
 
 class GaussianBlur:
     def __init__(self, sigma):
+        if sigma < 0:
+            raise ValueError(f"sigma must be non-negative, got {sigma}")
         self.sigma = sigma
 
     def __call__(self, img):
@@ -116,7 +129,7 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir):
                 total += labels.size(0)
                 correct += predicted.eq(labels).sum().item()
 
-        acc = 100.0 * correct / total
+        acc = 100.0 * correct / total if total > 0 else 0.0
         results[sigma] = acc
         print(f"  sigma={sigma:>2d}  accuracy={acc:.2f}%")
 
@@ -125,7 +138,7 @@ def run_ablation(model, dataset, test_indices, classes, device, results_dir):
         json.dump(results, f, indent=2)
 
     # Plot
-    fig, ax = plt.subplots(figsize=(8, 5))
+    _fig, ax = plt.subplots(figsize=(8, 5))
     ax.plot(sigmas, [results[s] for s in sigmas], "o-", linewidth=2, markersize=8)
     ax.set_xlabel("Gaussian Blur Sigma")
     ax.set_ylabel("Test Accuracy (%)")
@@ -160,7 +173,7 @@ def main():
     classes = dataset.classes
     num_classes = len(classes)
 
-    with open(splits_path, "r") as f:
+    with open(splits_path) as f:
         split_data = json.load(f)
     test_indices = split_data["test"]
 

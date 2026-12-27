@@ -1,17 +1,16 @@
 import json
 import os
+
 import cv2
 import numpy as np
-
-from config import (
-    DATA_DIR,
-    RAW_DIR,
-    MANIFEST_PATH,
-    DOWNLOAD_LOG_PATH,
-    CHROMA_THRESHOLD,
-    MIN_RESOLUTION,
-)
 from api_client import MangaDexClient
+from config import (
+    CHROMA_THRESHOLD,
+    DOWNLOAD_LOG_PATH,
+    MANIFEST_PATH,
+    MIN_RESOLUTION,
+    RAW_DIR,
+)
 
 
 def is_colored_page(img):
@@ -39,13 +38,15 @@ def is_chapter_complete(chapter_id, log):
 
 def load_log():
     if os.path.exists(DOWNLOAD_LOG_PATH):
-        with open(DOWNLOAD_LOG_PATH, "r") as f:
+        with open(DOWNLOAD_LOG_PATH) as f:
             return json.load(f)
     return {"chapters": {}, "stats": {"total_downloaded": 0, "total_filtered": 0, "total_failed": 0}}
 
 
 def save_log(log):
-    os.makedirs(os.path.dirname(DOWNLOAD_LOG_PATH), exist_ok=True)
+    parent_dir = os.path.dirname(DOWNLOAD_LOG_PATH)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
     with open(DOWNLOAD_LOG_PATH, "w") as f:
         json.dump(log, f, indent=2)
 
@@ -61,14 +62,24 @@ def download_chapter(client, chapter_info, chapter_dir, log):
 
     # Get image server info
     data = client.get(f"/at-home/server/{chapter_id}")
-    if not data:
+    if not data or not isinstance(data, dict):
         log["chapters"][chapter_id] = {"status": "failed", "reason": "at-home server error"}
         log["stats"]["total_failed"] += 1
         return
 
     base_url = data.get("baseUrl")
-    chapter_hash = data["chapter"]["hash"]
-    filenames = data["chapter"]["data"]
+    chapter_data = data.get("chapter")
+    if not isinstance(base_url, str) or not base_url.strip() or not isinstance(chapter_data, dict):
+        log["chapters"][chapter_id] = {"status": "failed", "reason": "malformed at-home server response"}
+        log["stats"]["total_failed"] += 1
+        return
+
+    chapter_hash = chapter_data.get("hash")
+    filenames = chapter_data.get("data")
+    if not isinstance(chapter_hash, str) or not chapter_hash.strip() or not isinstance(filenames, list):
+        log["chapters"][chapter_id] = {"status": "failed", "reason": "malformed at-home server response"}
+        log["stats"]["total_failed"] += 1
+        return
 
     pages_saved = 0
     pages_filtered = 0
@@ -110,8 +121,15 @@ def download_chapter(client, chapter_info, chapter_dir, log):
             f.write(img_bytes)
         pages_saved += 1
 
+    if pages_failed == 0:
+        status = "complete"
+    elif pages_saved == 0:
+        status = "failed"
+    else:
+        status = "partial"
+
     log["chapters"][chapter_id] = {
-        "status": "complete",
+        "status": status,
         "pages_saved": pages_saved,
         "pages_filtered": pages_filtered,
         "pages_failed": pages_failed,
@@ -129,7 +147,7 @@ def download_all():
         print("    Run build_manifest.py first.")
         return
 
-    with open(MANIFEST_PATH, "r") as f:
+    with open(MANIFEST_PATH) as f:
         manifest = json.load(f)
 
     client = MangaDexClient()
@@ -148,7 +166,7 @@ def download_all():
                 download_chapter(client, chapter_info, chapter_dir, log)
                 save_log(log)  # Save after each chapter for resume safety
 
-    print(f"\n\nDownload complete!")
+    print("\n\nDownload complete!")
     print(f"  Total pages saved: {log['stats']['total_downloaded']}")
     print(f"  Total pages filtered: {log['stats']['total_filtered']}")
     print(f"  Total pages failed: {log['stats']['total_failed']}")

@@ -1,0 +1,27 @@
+[project]
+name = "manga-stylometry"
+version = "1.0.0"
+description = "High-frequency spatial stylometry for monochromatic manga authorship attribution."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [
+    { name = "Kaloyan Dimitrov" },
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "SIM", "PLR0402"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"helper_scripts/diagnose_filters.py" = ["E402"]
+"tests/**" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src", "helper_scripts"]
+addopts = "-v"

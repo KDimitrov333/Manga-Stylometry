@@ -1,11 +1,12 @@
 """Quick diagnostic: download 5 pages from a failing chapter and print filter results."""
-import sys, os
+import os
+import sys
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
-from api_client import MangaDexClient
-from download_pages import is_too_small, is_colored_page
 import cv2
 import numpy as np
+from api_client import MangaDexClient
 
 client = MangaDexClient()
 
