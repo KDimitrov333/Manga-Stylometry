@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from datetime import UTC, datetime
 
@@ -18,29 +19,54 @@ def search_manga(client, title, author_id=None):
     # Try with author filter first
     params = {"title": title, "limit": 10}
     if author_id:
+        first_fallback_id = None
+        target_title = title.lower()
         # We try author and artist separately to ensure we don't miss anything due to AND logic
         for role in ["authors[]", "artists[]"]:
             search_params = params.copy()
             search_params[role] = [author_id]
             data = client.get("/manga", params=search_params)
-            if data and data.get("data"):
-                # Return the first one that matches the title
-                for entry in data["data"]:
-                    titles = entry["attributes"]["title"]
-                    alt_titles = entry["attributes"].get("altTitles", [])
-                    all_titles = [t.lower() for t in titles.values()]
+            entries = data.get("data") if isinstance(data, dict) else None
+            if not entries:
+                continue
+            if first_fallback_id is None:
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("id") is not None:
+                        first_fallback_id = entry["id"]
+                        break
+            # Return the first one that matches the title
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                attrs = entry.get("attributes")
+                if not isinstance(attrs, dict):
+                    continue
+                titles = attrs.get("title")
+                if not isinstance(titles, dict):
+                    continue
+                alt_titles = attrs.get("altTitles") or []
+                all_titles = [t.lower() for t in titles.values() if isinstance(t, str)]
+                if isinstance(alt_titles, list):
                     for alt in alt_titles:
-                        all_titles.extend([t.lower() for t in alt.values()])
-                    if title.lower() in all_titles:
-                        return entry["id"]
-                # Fallback to first if no exact title match but author matches
-                return data["data"][0]["id"]
+                        if isinstance(alt, dict):
+                            all_titles.extend(
+                                t.lower() for t in alt.values() if isinstance(t, str)
+                            )
+                if target_title in all_titles and entry.get("id") is not None:
+                    return entry["id"]
+        # Fallback to first matching author result if neither role had an exact title match
+        if first_fallback_id is not None:
+            return first_fallback_id
 
     # Fallback to general search
     data = client.get("/manga", params=params)
-    if not data or not data.get("data"):
+    entries = data.get("data") if isinstance(data, dict) else None
+    if not entries:
         return None
-    return data["data"][0]["id"]
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("id") is not None:
+            return entry["id"]
+    return None
 
 
 def fetch_all_chapters(client, manga_id):
@@ -61,7 +87,7 @@ def fetch_all_chapters(client, manga_id):
             break
 
         chapters.extend(data["data"])
-        total = data.get("total", 0)
+        total = data.get("total") or 0
         offset += limit
         if offset >= total or offset >= 10000:
             break
@@ -72,7 +98,7 @@ def fetch_all_chapters(client, manga_id):
 def deduplicate_chapters(chapters):
     best_per_number = {}
     for ch in chapters:
-        num = ch["attributes"]["chapter"]
+        num = ch["attributes"].get("chapter")
         if num is None:
             continue
 
@@ -91,26 +117,32 @@ def deduplicate_chapters(chapters):
         if num is None or (isinstance(num, str) and not num.strip()):
             return float("inf")
         try:
-            return float(num)
+            val = float(num)
         except (ValueError, TypeError):
             return float("inf")
+        return val if math.isfinite(val) else float("inf")
 
     return sorted(best_per_number.values(), key=sort_key)
 
 
 def sample_chapters_by_band(chapters, target_pages, bands=3):
-    if bands <= 0:
-        raise ValueError(f"bands must be positive, got {bands}")
+    if isinstance(bands, bool) or not isinstance(bands, int) or bands <= 0:
+        raise ValueError(f"bands must be a positive int, got {bands!r}")
     if not chapters or target_pages <= 0:
         return []
 
     total_available = len(chapters)
     band_size = max(1, total_available // bands)
     pages_per_band = target_pages // bands
+    small_target = pages_per_band == 0
+    band_target = 1 if small_target else pages_per_band
+    total_selected = 0
 
     selected = []
 
     for band_idx in range(bands):
+        if small_target and total_selected >= target_pages:
+            break
         band_start = band_idx * band_size
         band_end = band_start + band_size if band_idx < bands - 1 else total_available
         band_chapters = chapters[band_start:band_end]
@@ -119,7 +151,7 @@ def sample_chapters_by_band(chapters, target_pages, bands=3):
         band_pages = 0
 
         for ch in band_chapters:
-            if band_pages >= pages_per_band:
+            if band_pages >= band_target:
                 break
             pages = ch["attributes"].get("pages", 0) or 0
             if pages == 0:
@@ -131,6 +163,7 @@ def sample_chapters_by_band(chapters, target_pages, bands=3):
                 "band": band_label,
             })
             band_pages += pages
+            total_selected += pages
 
     return selected
 
@@ -138,6 +171,8 @@ def sample_chapters_by_band(chapters, target_pages, bands=3):
 def allocate_page_budget(series_info, total_budget):
     if total_budget <= 0:
         return {name: 0 for name in series_info}
+
+    available = {k: max(0, v["available_pages"]) for k, v in series_info.items()}
 
     # Primary series split the majority; secondary fills remainder
     primary = {k: v for k, v in series_info.items() if v["is_primary"]}
@@ -157,16 +192,16 @@ def allocate_page_budget(series_info, total_budget):
     # Distribute primary budget evenly among primary series
     if primary:
         per_primary = primary_budget // len(primary)
-        for name, info in primary.items():
-            allocations[name] = min(per_primary, info["available_pages"])
+        for name in primary:
+            allocations[name] = min(per_primary, available[name])
 
     # Distribute secondary budget proportionally to available pages
     if secondary:
-        total_secondary_available = sum(v["available_pages"] for v in secondary.values())
-        for name, info in secondary.items():
+        total_secondary_available = sum(available[k] for k in secondary)
+        for name in secondary:
             if total_secondary_available > 0:
-                proportion = info["available_pages"] / total_secondary_available
-                allocations[name] = min(int(secondary_budget * proportion), info["available_pages"])
+                proportion = available[name] / total_secondary_available
+                allocations[name] = min(int(secondary_budget * proportion), available[name])
             else:
                 allocations[name] = 0
 
@@ -175,7 +210,7 @@ def allocate_page_budget(series_info, total_budget):
     remaining = total_budget - used
     if remaining > 0:
         for name in list(primary) + list(secondary):
-            can_add = max(0, series_info[name]["available_pages"] - allocations[name])
+            can_add = max(0, available[name] - allocations[name])
             if can_add <= 0:
                 continue
             add = min(remaining, can_add)

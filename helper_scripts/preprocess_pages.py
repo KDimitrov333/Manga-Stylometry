@@ -18,6 +18,10 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 def extract_patches(img, patch_size=PATCH_SIZE, stride=PATCH_STRIDE):
+    if patch_size <= 0:
+        raise ValueError(f"patch_size must be positive, got {patch_size}")
+    if stride <= 0:
+        raise ValueError(f"stride must be positive, got {stride}")
     h, w = img.shape[:2]
     patches = []
     if h < patch_size or w < patch_size:
@@ -44,6 +48,8 @@ def is_patch_valid(patch, mean_min=PATCH_MEAN_MIN, mean_max=PATCH_MEAN_MAX, std_
 
 def normalize_page_height(img, target_height=1440):
     """Resize grayscale page preserving aspect ratio so single pages & spreads share physical scale."""
+    if target_height is not None and target_height <= 0:
+        raise ValueError(f"target_height must be positive or None, got {target_height}")
     h, w = img.shape[:2]
     if target_height is None or h == target_height:
         return img

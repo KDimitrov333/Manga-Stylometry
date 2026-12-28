@@ -1,10 +1,13 @@
 import json
+import math
 import os
 import sys
 import tempfile
 import types
 import unittest
 from collections import defaultdict
+from pathlib import Path
+from unittest import mock
 
 
 def _ensure_ml_stubs():
@@ -224,6 +227,160 @@ class TestTrainMainGuards(unittest.TestCase):
         if not self._has_real_torch():
             self.skipTest("torch is stubbed")
         train.run_smoke_test("cnn", train.torch.device("cpu"))
+
+
+class TestLoadYamlConfig(unittest.TestCase):
+    def test_missing_file_returns_empty_dict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertEqual(train.load_yaml_config(Path(tmpdir) / "missing.yaml"), {})
+
+    def test_empty_and_null_files_return_empty_dict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, content in (
+                ("empty.yaml", ""),
+                ("comment.yaml", "# just a comment\n"),
+                ("null.yaml", "null\n"),
+            ):
+                with self.subTest(name=name):
+                    path = Path(tmpdir) / name
+                    path.write_text(content)
+                    self.assertEqual(train.load_yaml_config(path), {})
+
+    def test_valid_mapping_returns_dict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "cfg.yaml"
+            path.write_text("train:\n  epochs: 5\n  lr: 0.002\n")
+            self.assertEqual(train.load_yaml_config(path), {"train": {"epochs": 5, "lr": 0.002}})
+
+    def test_non_dict_root_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, content in (
+                ("list.yaml", "- a\n- b\n"),
+                ("empty_list.yaml", "[]\n"),
+                ("string.yaml", "hello\n"),
+                ("empty_string.yaml", '""\n'),
+                ("int.yaml", "42\n"),
+                ("zero.yaml", "0\n"),
+                ("bool.yaml", "false\n"),
+            ):
+                with self.subTest(name=name):
+                    path = Path(tmpdir) / name
+                    path.write_text(content)
+                    with self.assertRaises(ValueError):
+                        train.load_yaml_config(path)
+
+
+class TestBuildSampler(unittest.TestCase):
+    def test_non_positive_num_samples_raises_value_error(self):
+        for labels, num_samples in (
+            ([0, 1, 1], -1),
+            ([0, 1, 1], 0),
+            ([], -1),
+            ([], 0),
+        ):
+            with self.subTest(labels=labels, num_samples=num_samples), self.assertRaises(ValueError):
+                train._build_sampler(labels, num_samples=num_samples)
+
+    def test_empty_labels_with_none_returns_none(self):
+        self.assertIsNone(train._build_sampler([], num_samples=None))
+
+    def test_positive_num_samples_is_respected(self):
+        if not hasattr(train.torch, "device"):
+            self.skipTest("torch is stubbed")
+        sampler = train._build_sampler([0, 0, 1], num_samples=5)
+        self.assertIsNotNone(sampler)
+        self.assertEqual(sampler.num_samples, 5)
+        default_sampler = train._build_sampler([0, 0, 1])
+        self.assertIsNotNone(default_sampler)
+        self.assertEqual(default_sampler.num_samples, 3)
+
+
+class TestResolveTrainHyperparams(unittest.TestCase):
+    def _make_args(self, **overrides):
+        defaults = {
+            "batch_size": None,
+            "epochs": None,
+            "patience": None,
+            "lr": None,
+            "seed": None,
+            "samples_per_epoch": 0,
+        }
+        defaults.update(overrides)
+        return types.SimpleNamespace(**defaults)
+
+    def test_uses_config_defaults_and_preserves_zero_seed_and_patience(self):
+        tr_cfg = {"batch_size": 32, "epochs": 15, "patience": 4, "lr": 1e-3, "seed": 42}
+        hp = train.resolve_train_hyperparams(self._make_args(patience=0, seed=0), tr_cfg)
+        self.assertEqual(hp["batch_size"], 32)
+        self.assertEqual(hp["epochs"], 15)
+        self.assertEqual(hp["patience"], 0)
+        self.assertTrue(math.isclose(hp["lr"], 1e-3))
+        self.assertEqual(hp["seed"], 0)
+        self.assertEqual(hp["samples_per_epoch"], 0)
+
+    def test_valid_cli_overrides_take_precedence(self):
+        tr_cfg = {"batch_size": 32, "epochs": 15, "patience": 4, "lr": 1e-3, "seed": 42}
+        hp = train.resolve_train_hyperparams(
+            self._make_args(batch_size=8, epochs=3, patience=1, lr=5e-4, seed=7, samples_per_epoch=16),
+            tr_cfg,
+        )
+        self.assertEqual(
+            hp,
+            {
+                "batch_size": 8,
+                "epochs": 3,
+                "patience": 1,
+                "lr": 5e-4,
+                "seed": 7,
+                "samples_per_epoch": 16,
+            },
+        )
+
+    def test_rejects_falsy_and_negative_int_overrides(self):
+        tr_cfg = {"batch_size": 32, "epochs": 15, "patience": 4, "lr": 1e-3, "seed": 42}
+        bad_cases = [
+            {"batch_size": 0},
+            {"batch_size": -4},
+            {"epochs": 0},
+            {"epochs": -1},
+            {"patience": -1},
+            {"samples_per_epoch": -1},
+        ]
+        for overrides in bad_cases:
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                train.resolve_train_hyperparams(self._make_args(**overrides), tr_cfg)
+
+    def test_rejects_zero_negative_nan_and_inf_lr(self):
+        tr_cfg = {"batch_size": 32, "epochs": 15, "patience": 4, "lr": 1e-3, "seed": 42}
+        for bad_lr in (0.0, -1e-3, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(lr=bad_lr), self.assertRaises(ValueError):
+                train.resolve_train_hyperparams(self._make_args(lr=bad_lr), tr_cfg)
+
+    def test_rejects_invalid_config_defaults(self):
+        bad_cfgs = [
+            {"batch_size": 0},
+            {"epochs": -2},
+            {"patience": -1},
+            {"lr": 0.0},
+            {"lr": float("nan")},
+        ]
+        for tr_cfg in bad_cfgs:
+            with self.subTest(tr_cfg=tr_cfg), self.assertRaises(ValueError):
+                train.resolve_train_hyperparams(self._make_args(), tr_cfg)
+
+    def test_main_rejects_zero_lr_and_batch_size(self):
+        for argv in (["train.py", "--batch-size", "0"], ["train.py", "--lr", "0.0"]):
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(
+                    train.torchvision.datasets,
+                    "ImageFolder",
+                    side_effect=AssertionError("main() should fail validation before loading dataset"),
+                ),
+                self.assertRaises(ValueError),
+            ):
+                train.main()
 
 
 if __name__ == "__main__":

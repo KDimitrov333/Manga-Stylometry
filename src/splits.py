@@ -30,11 +30,6 @@ def get_page_key(filepath: str) -> str:
     return f"{artist}/{series}/{chapter}/{page}"
 
 
-def _sample_class_map(dataset) -> tuple[dict[int, str], dict[int, dict[str, list[int]]]]:
-    idx_to_class = {idx: name for name, idx in dataset.class_to_idx.items()}
-    return idx_to_class, {}
-
-
 def build_chapter_splits(
     dataset,
     seed: int = 42,
@@ -91,6 +86,10 @@ def build_cross_series_splits(
     test_idx: list[int] = []
 
     for idx, (filepath, label) in enumerate(dataset.samples):
+        if label not in idx_to_class:
+            raise KeyError(
+                f"Sample index {idx} ({filepath!r}) has label {label!r} absent from class_to_idx."
+            )
         artist_name = idx_to_class[label]
         series, chapter, _ = parse_patch_identity(filepath)
         if series.lower() in excluded:
@@ -144,4 +143,16 @@ def save_splits(splits: dict[str, list[int]], path: str, meta: dict | None = Non
 def load_splits(path: str) -> dict[str, list[int]]:
     with open(path) as f:
         data = json.load(f)
-    return {"train": data["train"], "val": data["val"], "test": data["test"]}
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected split file {path!r} to contain a JSON object, got {type(data).__name__}.")
+    splits: dict[str, list[int]] = {}
+    for key in ("train", "val", "test"):
+        if key not in data:
+            raise ValueError(f"Split file {path!r} is missing required key {key!r}.")
+        indices = data[key]
+        if not isinstance(indices, list) or not all(
+            isinstance(i, int) and not isinstance(i, bool) for i in indices
+        ):
+            raise ValueError(f"Split {key!r} in {path!r} must be a list of integers.")
+        splits[key] = indices
+    return splits

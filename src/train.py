@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import sys
@@ -56,7 +57,12 @@ def load_yaml_config(config_path: Path) -> dict:
     if not config_path.exists():
         return {}
     with open(config_path) as f:
-        return yaml.safe_load(f) or {}
+        parsed = yaml.safe_load(f)
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected YAML mapping in {config_path}, got {type(parsed).__name__}")
+    return parsed
 
 
 def run_smoke_test(model_name: str, device: torch.device) -> None:
@@ -92,12 +98,44 @@ def run_smoke_test(model_name: str, device: torch.device) -> None:
 
 
 def _build_sampler(labels: list[int], num_samples: int | None = None) -> WeightedRandomSampler | None:
+    if num_samples is not None and num_samples <= 0:
+        raise ValueError(f"num_samples must be > 0, got {num_samples}")
     if not labels:
         return None
     counts = Counter(labels)
     weights = [1.0 / counts[lbl] for lbl in labels]
-    n = num_samples if (num_samples is not None and num_samples > 0) else len(weights)
+    n = num_samples if num_samples is not None else len(weights)
     return WeightedRandomSampler(weights, num_samples=n, replacement=True)
+
+
+def resolve_train_hyperparams(args: argparse.Namespace, tr_cfg: dict) -> dict[str, int | float]:
+    batch_size = int(args.batch_size) if args.batch_size is not None else int(tr_cfg.get("batch_size", 32))
+    epochs = int(args.epochs) if args.epochs is not None else int(tr_cfg.get("epochs", 15))
+    patience = int(args.patience) if args.patience is not None else int(tr_cfg.get("patience", 4))
+    lr = float(args.lr) if args.lr is not None else float(tr_cfg.get("lr", 1e-3))
+    seed = int(args.seed) if args.seed is not None else int(tr_cfg.get("seed", 42))
+    raw_samples = getattr(args, "samples_per_epoch", 0)
+    samples_per_epoch = int(raw_samples) if raw_samples is not None else 0
+
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    if epochs <= 0:
+        raise ValueError(f"epochs must be > 0, got {epochs}")
+    if patience < 0:
+        raise ValueError(f"patience must be >= 0, got {patience}")
+    if not math.isfinite(lr) or lr <= 0.0:
+        raise ValueError(f"lr must be finite and > 0, got {lr}")
+    if samples_per_epoch < 0:
+        raise ValueError(f"samples_per_epoch must be >= 0, got {samples_per_epoch}")
+
+    return {
+        "batch_size": batch_size,
+        "epochs": epochs,
+        "patience": patience,
+        "lr": lr,
+        "seed": seed,
+        "samples_per_epoch": samples_per_epoch,
+    }
 
 
 def _save_safetensors(model: nn.Module, path: Path, metadata: dict[str, str]) -> None:
@@ -142,14 +180,16 @@ def main() -> None:
     sp_cfg = cfg.get("splits", {})
 
     processed_dir = str(project_root / (args.data_dir or data_cfg.get("processed_dir", "data/processed_v2")))
-    batch_size = args.batch_size or int(tr_cfg.get("batch_size", 32))
-    epochs = args.epochs or int(tr_cfg.get("epochs", 15))
-    patience = args.patience or int(tr_cfg.get("patience", 4))
-    lr = args.lr or float(tr_cfg.get("lr", 1e-3))
+    hp = resolve_train_hyperparams(args, tr_cfg)
+    batch_size = int(hp["batch_size"])
+    epochs = int(hp["epochs"])
+    patience = int(hp["patience"])
+    lr = float(hp["lr"])
     weight_decay = float(tr_cfg.get("weight_decay", 1e-2))
     label_smoothing = float(tr_cfg.get("label_smoothing", 0.05))
     num_workers = int(tr_cfg.get("num_workers", 6))
-    seed = args.seed if args.seed is not None else int(tr_cfg.get("seed", 42))
+    seed = int(hp["seed"])
+    samples_per_epoch = int(hp["samples_per_epoch"])
     use_scan_aug = not args.no_scan_aug
 
     random.seed(seed)
@@ -217,7 +257,7 @@ def main() -> None:
     train_subset = Subset(full_train_ds, splits["train"])
     val_subset = Subset(full_eval_ds, splits["val"])
     train_labels = [full_train_ds.targets[i] for i in splits["train"]]
-    sampler = _build_sampler(train_labels, num_samples=args.samples_per_epoch or None)
+    sampler = _build_sampler(train_labels, num_samples=samples_per_epoch or None)
 
     pin = device.type == "cuda"
     train_loader = DataLoader(
@@ -275,6 +315,7 @@ def main() -> None:
         tr_correct = 0
         tr_total = 0
         tr_loss_sum = 0.0
+        tr_non_finite = False
 
         for inputs, labels in train_loader:
             inputs = inputs.to(device, non_blocking=True)
@@ -289,6 +330,14 @@ def main() -> None:
             else:
                 logits = model(inputs)
                 loss = criterion(logits, labels)
+            if not bool(torch.isfinite(loss).all()) or not bool(torch.isfinite(logits).all()):
+                tr_non_finite = True
+                print(
+                    f"Non-finite training logits/loss ({loss.item()}) at epoch {epoch}; "
+                    "aborting training without saving.",
+                    flush=True,
+                )
+                break
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
             optimizer.step()
@@ -298,6 +347,9 @@ def main() -> None:
             tr_total += labels.size(0)
             tr_correct += int(preds.eq(labels).sum().item())
 
+        if tr_non_finite:
+            break
+
         scheduler.step()
         tr_acc = 100.0 * tr_correct / max(tr_total, 1)
         tr_loss = tr_loss_sum / max(tr_total, 1)
@@ -305,6 +357,7 @@ def main() -> None:
         # Validation
         model.eval()
         val_loss_sum = 0.0
+        val_non_finite = False
         val_preds_all: list[int] = []
         val_labels_all: list[int] = []
         with torch.no_grad():
@@ -320,23 +373,36 @@ def main() -> None:
                 else:
                     logits = model(inputs)
                     loss = criterion(logits, labels)
+                if not bool(torch.isfinite(loss).all()) or not bool(torch.isfinite(logits).all()):
+                    val_non_finite = True
+                    val_loss_sum = float("nan")
+                    break
                 val_loss_sum += float(loss.item()) * labels.size(0)
                 val_preds_all.extend(logits.argmax(dim=1).cpu().tolist())
                 val_labels_all.extend(labels.cpu().tolist())
 
-        val_loss = val_loss_sum / max(len(val_labels_all), 1)
-        val_acc = (
-            100.0 * sum(int(p == y) for p, y in zip(val_preds_all, val_labels_all)) / max(len(val_labels_all), 1)
-        )
-        val_f1 = 100.0 * float(f1_score(val_labels_all, val_preds_all, average="macro", zero_division=0))
+        has_val = len(val_labels_all) > 0
+        if val_non_finite:
+            val_loss = float("nan")
+            val_acc = 0.0
+            val_f1 = 0.0
+        elif not has_val:
+            val_loss = float("inf")
+            val_acc = 0.0
+            val_f1 = 0.0
+        else:
+            val_loss = val_loss_sum / len(val_labels_all)
+            val_acc = 100.0 * sum(int(p == y) for p, y in zip(val_preds_all, val_labels_all)) / len(val_labels_all)
+            val_f1 = 100.0 * float(f1_score(val_labels_all, val_preds_all, average="macro", zero_division=0))
+        val_valid = has_val and not val_non_finite and math.isfinite(val_loss) and math.isfinite(val_f1)
         ep_sec = time.time() - ep_t0
 
         history.append(
             {
                 "epoch": epoch,
-                "train_loss": round(tr_loss, 4),
+                "train_loss": round(tr_loss, 4) if math.isfinite(tr_loss) else None,
                 "train_acc": round(tr_acc, 2),
-                "val_loss": round(val_loss, 4),
+                "val_loss": round(val_loss, 4) if math.isfinite(val_loss) else None,
                 "val_acc": round(val_acc, 2),
                 "val_macro_f1": round(val_f1, 2),
                 "seconds": round(ep_sec, 2),
@@ -348,7 +414,7 @@ def main() -> None:
             flush=True,
         )
 
-        if val_f1 > best_val_f1:
+        if val_valid and val_f1 > best_val_f1:
             best_val_f1 = val_f1
             best_epoch = epoch
             patience_counter = 0
@@ -366,9 +432,16 @@ def main() -> None:
             )
             print(f"  -> Saved {ckpt_path.name} (val_macro_f1={best_val_f1:.2f}%)", flush=True)
         else:
+            if not val_valid:
+                print(
+                    f"  -> Skipping checkpoint save at epoch {epoch} "
+                    f"(val_samples={len(val_labels_all)}, non_finite={val_non_finite}, val_loss={val_loss})",
+                    flush=True,
+                )
             patience_counter += 1
             if patience_counter >= patience:
-                print(f"Early stopping at epoch {epoch} (best={best_epoch}, val_macro_f1={best_val_f1:.2f}%)", flush=True)
+                best_desc = f"val_macro_f1={best_val_f1:.2f}%" if best_epoch > 0 else "no valid checkpoint saved"
+                print(f"Early stopping at epoch {epoch} (best={best_epoch}, {best_desc})", flush=True)
                 break
 
     total_min = (time.time() - t_start) / 60.0
@@ -384,10 +457,10 @@ def main() -> None:
         "classes": classes,
         "num_params": total_params,
         "best_epoch": best_epoch,
-        "best_val_macro_f1": round(best_val_f1, 2),
+        "best_val_macro_f1": round(best_val_f1, 2) if best_epoch > 0 else None,
         "train_minutes": round(total_min, 2),
         "peak_vram_mb": peak_vram_mb,
-        "checkpoint": str(ckpt_path.relative_to(project_root)),
+        "checkpoint": str(ckpt_path.relative_to(project_root)) if best_epoch > 0 else None,
         "history": history,
     }
     meta_path = results_dir / f"train_{tag}.json"

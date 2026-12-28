@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import random
+from collections.abc import Sequence
+from numbers import Real
 
 import cv2
 import numpy as np
@@ -10,14 +13,44 @@ from PIL import Image
 from torchvision import transforms
 
 
+def _is_finite_real(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _validate_probability(p: float) -> None:
+    if not _is_finite_real(p) or not (0.0 <= float(p) <= 1.0):
+        raise ValueError(f"Invalid probability p={p!r}; expected finite value in [0.0, 1.0]")
+
+
+def _validate_positive_range(bounds: Sequence[float], name: str) -> tuple[float, float]:
+    if isinstance(bounds, (str, bytes, bytearray)) or not isinstance(bounds, Sequence) or len(bounds) != 2:
+        raise ValueError(f"Invalid {name}: {bounds!r}; expected a length-2 sequence of finite numbers")
+    lo, hi = bounds
+    if not (_is_finite_real(lo) and _is_finite_real(hi)):
+        raise ValueError(f"Invalid {name}: {bounds!r}; bounds must be finite real numbers")
+    lo_f = float(lo)
+    hi_f = float(hi)
+    if not (0.0 < lo_f <= hi_f):
+        raise ValueError(f"Invalid {name}: [{lo}, {hi}]; expected 0 < lo <= hi")
+    return (lo_f, hi_f)
+
+
 class RandomJPEGCompression:
     """In-memory JPEG encode/decode jitter to erase raw PNG-vs-JPG compression shortcuts."""
 
     def __init__(self, min_q: int = 65, max_q: int = 95, p: float = 0.7) -> None:
+        if isinstance(min_q, bool) or not isinstance(min_q, int):
+            raise ValueError(f"Invalid JPEG quality min_q={min_q!r}; expected non-bool int")
+        if isinstance(max_q, bool) or not isinstance(max_q, int):
+            raise ValueError(f"Invalid JPEG quality max_q={max_q!r}; expected non-bool int")
         if not (1 <= min_q <= max_q <= 100):
             raise ValueError(f"Invalid JPEG quality bounds: [{min_q}, {max_q}]")
-        if not (0.0 <= p <= 1.0):
-            raise ValueError(f"Invalid probability p={p}")
+        _validate_probability(p)
         self.min_q = min_q
         self.max_q = max_q
         self.p = p
@@ -45,8 +78,9 @@ class RandomGammaContrast:
         contrast_range: tuple[float, float] = (0.85, 1.15),
         p: float = 0.5,
     ) -> None:
-        self.gamma_range = gamma_range
-        self.contrast_range = contrast_range
+        self.gamma_range = _validate_positive_range(gamma_range, "gamma_range")
+        self.contrast_range = _validate_positive_range(contrast_range, "contrast_range")
+        _validate_probability(p)
         self.p = p
 
     def __call__(self, img: Image.Image) -> Image.Image:
@@ -71,7 +105,10 @@ class RandomScaleCrop:
         size: int = 512,
         p: float = 0.5,
     ) -> None:
-        self.scale_range = scale_range
+        self.scale_range = _validate_positive_range(scale_range, "scale_range")
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            raise ValueError(f"Invalid size={size!r}; expected positive non-bool int")
+        _validate_probability(p)
         self.size = size
         self.p = p
 

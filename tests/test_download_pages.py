@@ -174,6 +174,10 @@ class TestDownloadChapter(unittest.TestCase):
             self.assertEqual(log["chapters"]["ch-1"]["status"], "partial")
             self.assertEqual(log["chapters"]["ch-1"]["pages_saved"], 1)
             self.assertEqual(log["chapters"]["ch-1"]["pages_failed"], 1)
+            self.assertEqual(
+                log["stats"],
+                {"total_downloaded": 1, "total_filtered": 0, "total_failed": 1},
+            )
             self.assertFalse(download_pages.is_chapter_complete("ch-1", log))
 
             # Resume run succeeds on the failed page and marks chapter complete
@@ -182,6 +186,10 @@ class TestDownloadChapter(unittest.TestCase):
             self.assertEqual(log["chapters"]["ch-1"]["status"], "complete")
             self.assertEqual(log["chapters"]["ch-1"]["pages_saved"], 2)
             self.assertEqual(log["chapters"]["ch-1"]["pages_failed"], 0)
+            self.assertEqual(
+                log["stats"],
+                {"total_downloaded": 2, "total_filtered": 0, "total_failed": 0},
+            )
             self.assertTrue(download_pages.is_chapter_complete("ch-1", log))
 
     def test_all_pages_failed_sets_failed_status(self):
@@ -236,6 +244,107 @@ class TestDownloadChapter(unittest.TestCase):
         self.assertEqual(entry["pages_filtered"], 2)
         self.assertEqual(entry["pages_failed"], 1)
         self.assertEqual(log["stats"], {"total_downloaded": 2, "total_filtered": 2, "total_failed": 1})
+
+    def test_resume_recomputes_stats_across_filtered_server_errors_and_multiple_chapters(self):
+        base = "https://img.example"
+        valid_bytes = _encode_png(_make_grayscale_img())
+        small_bytes = _encode_png(_make_grayscale_img(100, 100))
+        payload1 = {"baseUrl": base, "chapter": {"hash": "h1", "data": ["p0.png"]}}
+        payload2 = {"baseUrl": base, "chapter": {"hash": "h2", "data": ["p0.png", "p1.png", "p2.png"]}}
+        log = _make_log()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # First chapter completes normally
+            client1 = _FakeClient(payload1, {f"{base}/data/h1/p0.png": valid_bytes})
+            download_pages.download_chapter(client1, _make_chapter_info("ch-1", "1"), tmpdir, log)
+            self.assertEqual(log["stats"], {"total_downloaded": 1, "total_filtered": 0, "total_failed": 0})
+
+            # Second chapter fails twice at the at-home server, should only count once
+            bad_client = _FakeClient(None)
+            download_pages.download_chapter(bad_client, _make_chapter_info("ch-2", "2"), tmpdir, log)
+            download_pages.download_chapter(bad_client, _make_chapter_info("ch-2", "2"), tmpdir, log)
+            self.assertEqual(log["stats"], {"total_downloaded": 1, "total_filtered": 0, "total_failed": 1})
+
+            # Second chapter then partially succeeds (1 saved, 1 filtered, 1 failed)
+            images2 = {
+                f"{base}/data/h2/p0.png": valid_bytes,
+                f"{base}/data/h2/p1.png": small_bytes,
+                f"{base}/data/h2/p2.png": None,
+            }
+            client2 = _FakeClient(payload2, images2)
+            download_pages.download_chapter(client2, _make_chapter_info("ch-2", "2"), tmpdir, log)
+            self.assertEqual(log["stats"], {"total_downloaded": 2, "total_filtered": 1, "total_failed": 1})
+
+            # Second chapter resumes and succeeds on p2
+            images2[f"{base}/data/h2/p2.png"] = valid_bytes
+            download_pages.download_chapter(client2, _make_chapter_info("ch-2", "2"), tmpdir, log)
+            self.assertEqual(log["stats"], {"total_downloaded": 3, "total_filtered": 1, "total_failed": 0})
+
+    def test_chapter_num_sanitization_prevents_path_errors_and_traversal(self):
+        base = "https://img.example"
+        valid_bytes = _encode_png(_make_grayscale_img())
+        payload = {"baseUrl": base, "chapter": {"hash": "h1", "data": ["p0.png"]}}
+        images = {f"{base}/data/h1/p0.png": valid_bytes}
+
+        cases = [
+            ("ch-slash", "1/2", "1-2_000.png"),
+            ("ch-dot", "1.5", "1.5_000.png"),
+            ("ch-backslash", r"1\2", None),
+            ("ch-traversal", "../escape", None),
+            ("ch-dotdot", "..", None),
+        ]
+        for chapter_id, chapter_num, expected_name in cases:
+            with self.subTest(chapter_num=chapter_num), tempfile.TemporaryDirectory() as outer_dir:
+                chapter_dir = os.path.join(outer_dir, "chapter")
+                client = _FakeClient(payload, images)
+                log = _make_log()
+                download_pages.download_chapter(client, _make_chapter_info(chapter_id, chapter_num), chapter_dir, log)
+                self.assertEqual(log["chapters"][chapter_id]["status"], "complete")
+                self.assertEqual(log["chapters"][chapter_id]["pages_saved"], 1)
+                entries = os.listdir(chapter_dir)
+                self.assertEqual(len(entries), 1)
+                self.assertNotIn("/", entries[0])
+                self.assertNotIn("\\", entries[0])
+                self.assertNotIn("..", entries[0])
+                saved_path = os.path.join(chapter_dir, entries[0])
+                self.assertTrue(os.path.isfile(saved_path))
+                self.assertEqual(
+                    os.path.commonpath([os.path.realpath(chapter_dir), os.path.realpath(saved_path)]),
+                    os.path.realpath(chapter_dir),
+                )
+                if expected_name is not None:
+                    self.assertEqual(entries[0], expected_name)
+
+    def test_atomic_write_and_empty_existing_file_redownload(self):
+        base = "https://img.example"
+        valid_bytes = _encode_png(_make_grayscale_img())
+        payload = {"baseUrl": base, "chapter": {"hash": "h1", "data": ["p0.png"]}}
+        images = {f"{base}/data/h1/p0.png": valid_bytes}
+
+        # 1) Failed write/replace must not leave out_path or stray temp files behind
+        with tempfile.TemporaryDirectory() as tmpdir:
+            client = _FakeClient(payload, images)
+            log = _make_log()
+            with mock.patch("download_pages.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                download_pages.download_chapter(client, _make_chapter_info("ch-err", "1"), tmpdir, log)
+            self.assertEqual(os.listdir(tmpdir), [])
+
+        # 2) Pre-existing 0-byte truncated file must be re-downloaded atomically
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = os.path.join(tmpdir, "1_000.png")
+            with open(out_path, "wb"):
+                pass
+            self.assertEqual(os.path.getsize(out_path), 0)
+
+            client = _FakeClient(payload, images)
+            log = _make_log()
+            with mock.patch("download_pages.os.replace", wraps=os.replace) as spy_replace:
+                download_pages.download_chapter(client, _make_chapter_info("ch-trunc", "1"), tmpdir, log)
+            self.assertEqual(spy_replace.call_count, 1)
+            self.assertEqual(client.download_calls, [f"{base}/data/h1/p0.png"])
+            with open(out_path, "rb") as f:
+                self.assertEqual(f.read(), valid_bytes)
+            self.assertEqual(os.listdir(tmpdir), ["1_000.png"])
 
 
 if __name__ == "__main__":

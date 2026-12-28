@@ -1,4 +1,5 @@
 import importlib
+import json
 import sys
 import tempfile
 import types
@@ -109,6 +110,8 @@ def _load_evaluate():
 
 
 evaluate = _load_evaluate()
+_HAS_REAL_NUMPY = isinstance(getattr(evaluate.np, "ndarray", None), type)
+_HAS_REAL_TORCH = isinstance(getattr(evaluate.torch, "Tensor", None), type)
 
 
 class _FakeTensor:
@@ -259,6 +262,104 @@ class TestEvaluateLogic(unittest.TestCase):
                     model, tmpdir, [], ["a", "b"], evaluate.torch.device("cpu"), sigmas=[0, 2]
                 )
             self.assertEqual(res, {"0": 0.0, "2": 0.0})
+
+    def test_run_ablation_curve_empty_sigmas_returns_empty_dict(self):
+        model = _DummyModel([])
+        with mock.patch.object(
+            evaluate.torchvision.datasets, "ImageFolder", side_effect=AssertionError("should not be called")
+        ):
+            res = evaluate.run_ablation_curve(
+                model, "unused", [], ["a", "b"], evaluate.torch.device("cpu"), sigmas=[]
+            )
+        self.assertEqual(res, {})
+
+    def test_gaussian_blur_rejects_nonfinite_sigma(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                evaluate.GaussianBlur(bad)
+
+    @unittest.skipUnless(_HAS_REAL_NUMPY and _HAS_REAL_TORCH, "requires real numpy and torch")
+    def test_infer_subset_empty_indices(self):
+        fake_dataset = types.SimpleNamespace(classes=["a", "b", "c"], samples=[])
+        model = _DummyModel([])
+        probs, labels, filepaths = evaluate.infer_subset(model, fake_dataset, [], evaluate.torch.device("cpu"))
+        self.assertEqual(probs.shape, (0, 3))
+        self.assertEqual(probs.dtype, evaluate.np.float32)
+        self.assertEqual(labels.shape, (0,))
+        self.assertEqual(labels.dtype, evaluate.np.int64)
+        self.assertEqual(filepaths, [])
+
+    @unittest.skipUnless(_HAS_REAL_NUMPY and _HAS_REAL_TORCH, "requires real numpy and torch")
+    def test_main_empty_labels_sets_patch_acc_zero(self):
+        np = evaluate.np
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "data").mkdir()
+            (root / "data" / "splits_v2_chapter.json").write_text(json.dumps({"test": []}))
+            fake_dataset = types.SimpleNamespace(classes=["a", "b"], samples=[], targets=[])
+            fake_probs = np.empty((0, 2), dtype=np.float32)
+            fake_labels = np.empty((0,), dtype=np.int64)
+            fake_file = str(root / "src" / "evaluate.py")
+            argv = ["evaluate.py", "--model", "cnn", "--checkpoint", "fake.safetensors", "--tag", "empty_test"]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(evaluate, "__file__", fake_file),
+                mock.patch.object(evaluate.torchvision.datasets, "ImageFolder", return_value=fake_dataset),
+                mock.patch.object(evaluate, "load_model", return_value=_DummyModel([])),
+                mock.patch.object(evaluate, "infer_subset", return_value=(fake_probs, fake_labels, [])),
+                mock.patch.object(evaluate, "save_confusion_matrix"),
+            ):
+                evaluate.main()
+            payload = json.loads((root / "results" / "eval_empty_test.json").read_text())
+            self.assertEqual(payload["patch_acc"], 0.0)
+            self.assertEqual(payload["patch_macro_f1"], 0.0)
+            self.assertEqual(payload["ece_pct"], 0.0)
+            self.assertEqual(payload["test_patches"], 0)
+
+    @unittest.skipUnless(_HAS_REAL_NUMPY, "requires real numpy")
+    def test_compute_ece_validation_and_empty(self):
+        np = evaluate.np
+        valid_probs = np.array([[0.9, 0.1], [0.2, 0.8]], dtype=np.float64)
+        valid_labels = np.array([0, 1], dtype=np.int64)
+        for bad_bins in (0, -1, -5):
+            with self.assertRaises(ValueError):
+                evaluate.compute_ece(valid_probs, valid_labels, n_bins=bad_bins)
+        with self.assertRaises(ValueError):
+            evaluate.compute_ece(np.array([0.9, 0.1]), valid_labels)
+        with self.assertRaises(ValueError):
+            evaluate.compute_ece(np.empty((2, 0)), valid_labels)
+        with self.assertRaises(ValueError):
+            evaluate.compute_ece(valid_probs, np.array([0]))
+        with self.assertRaises(ValueError):
+            evaluate.compute_ece(valid_probs, np.array([[0], [1]]))
+        self.assertEqual(
+            evaluate.compute_ece(np.empty((0, 2), dtype=np.float32), np.empty((0,), dtype=np.int64)),
+            0.0,
+        )
+        # Valid-input ECE value check: |1.0 - 0.85| * 100 = 15.0%
+        self.assertEqual(evaluate.compute_ece(valid_probs, valid_labels, n_bins=10), 15.0)
+
+    @unittest.skipUnless(_HAS_REAL_NUMPY, "requires real numpy")
+    def test_aggregate_page_predictions_validation_and_tiebreak(self):
+        np = evaluate.np
+        fps = ["root/A/S1_1_001_r00_c00.png", "root/A/S1_1_001_r00_c01.png"]
+        probs = np.array([[0.1, 0.2, 0.7], [0.1, 0.7, 0.2]], dtype=np.float64)
+        labels = np.array([1, 1], dtype=np.int64)
+
+        # Length mismatch rejected via strict zip
+        with self.assertRaises(ValueError):
+            evaluate.aggregate_page_predictions(fps[:1], probs, labels)
+        with self.assertRaises(ValueError):
+            evaluate.aggregate_page_predictions(fps, probs, labels[:1])
+
+        # Conflicting labels on same page rejected
+        with self.assertRaises(ValueError):
+            evaluate.aggregate_page_predictions(fps, probs, np.array([0, 1], dtype=np.int64))
+
+        # Majority-vote tie between class 2 (inserted first) and class 1 chooses smallest index (1)
+        agg = evaluate.aggregate_page_predictions(fps, probs, labels)
+        self.assertEqual(agg["pages"], 1)
+        self.assertEqual(agg["majority_acc"], 100.0)
 
 
 if __name__ == "__main__":

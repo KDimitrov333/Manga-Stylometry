@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from collections import Counter, defaultdict
@@ -65,6 +66,16 @@ def compute_class_metrics(matrix):
 
 def compute_ece(probs: np.ndarray, labels: np.ndarray, n_bins: int = 15) -> float:
     """Expected Calibration Error (ECE) in percentage points."""
+    if isinstance(n_bins, bool) or n_bins <= 0:
+        raise ValueError(f"n_bins must be a positive integer, got {n_bins}")
+    probs = np.asarray(probs)
+    labels = np.asarray(labels)
+    if probs.ndim != 2:
+        raise ValueError(f"probs must be 2D (N, C), got shape {probs.shape}")
+    if probs.shape[1] == 0:
+        raise ValueError("probs must have at least one class column")
+    if labels.ndim != 1 or probs.shape[0] != len(labels):
+        raise ValueError(f"probs rows ({probs.shape[0]}) must match 1D labels length ({labels.shape})")
     if len(labels) == 0:
         return 0.0
     confidences = probs.max(axis=1)
@@ -90,35 +101,39 @@ def aggregate_page_predictions(
     page_preds: dict[str, list[int]] = defaultdict(list)
     page_label: dict[str, int] = {}
 
-    for fp, pr, lbl in zip(filepaths, probs, labels):
+    for fp, pr, lbl in zip(filepaths, probs, labels, strict=True):
         pk = get_page_key(fp)
+        lbl_int = int(lbl)
+        if pk in page_label and page_label[pk] != lbl_int:
+            raise ValueError(f"Conflicting labels for page {pk!r}: {page_label[pk]} vs {lbl_int}")
         page_probs[pk].append(pr)
         page_preds[pk].append(int(np.argmax(pr)))
-        page_label[pk] = int(lbl)
+        page_label[pk] = lbl_int
 
     y_true, y_mean, y_vote = [], [], []
     for pk, lbl in page_label.items():
         y_true.append(lbl)
         mean_p = np.mean(page_probs[pk], axis=0)
         y_mean.append(int(np.argmax(mean_p)))
-        y_vote.append(Counter(page_preds[pk]).most_common(1)[0][0])
+        counts = Counter(page_preds[pk])
+        y_vote.append(min(counts, key=lambda cls: (-counts[cls], cls)))
 
     n_pages = len(y_true)
     if n_pages == 0:
         return {"pages": 0, "mean_prob_acc": 0.0, "mean_prob_macro_f1": 0.0, "majority_acc": 0.0, "majority_macro_f1": 0.0}
     return {
         "pages": n_pages,
-        "mean_prob_acc": round(100.0 * sum(int(a == b) for a, b in zip(y_mean, y_true)) / n_pages, 2),
+        "mean_prob_acc": round(100.0 * sum(int(a == b) for a, b in zip(y_mean, y_true, strict=True)) / n_pages, 2),
         "mean_prob_macro_f1": round(100.0 * float(f1_score(y_true, y_mean, average="macro", zero_division=0)), 2),
-        "majority_acc": round(100.0 * sum(int(a == b) for a, b in zip(y_vote, y_true)) / n_pages, 2),
+        "majority_acc": round(100.0 * sum(int(a == b) for a, b in zip(y_vote, y_true, strict=True)) / n_pages, 2),
         "majority_macro_f1": round(100.0 * float(f1_score(y_true, y_vote, average="macro", zero_division=0)), 2),
     }
 
 
 class GaussianBlur:
     def __init__(self, sigma: float) -> None:
-        if sigma < 0:
-            raise ValueError(f"sigma must be non-negative, got {sigma}")
+        if not math.isfinite(sigma) or sigma < 0:
+            raise ValueError(f"sigma must be finite and non-negative, got {sigma}")
         self.sigma = sigma
 
     def __call__(self, img: Image.Image) -> Image.Image:
@@ -240,7 +255,8 @@ def run_ablation_curve(
     device: torch.device,
     sigmas: list[int] | None = None,
 ) -> dict[str, float]:
-    sigmas = sigmas or [0, 1, 2, 3, 5, 7, 10, 15]
+    if sigmas is None:
+        sigmas = [0, 1, 2, 3, 5, 7, 10, 15]
     results: dict[str, float] = {}
     for sigma in sigmas:
         tf = transforms.Compose(
@@ -275,6 +291,14 @@ def infer_subset(
     device: torch.device,
     batch_size: int = 32,
 ) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    if not indices:
+        classes = getattr(dataset, "classes", None)
+        if classes is not None:
+            num_classes = len(classes)
+        else:
+            class_to_idx = getattr(dataset, "class_to_idx", None)
+            num_classes = len(class_to_idx) if class_to_idx is not None else 0
+        return np.empty((0, num_classes), dtype=np.float32), np.empty((0,), dtype=np.int64), []
     use_nhwc = device.type == "cuda"
     if use_nhwc:
         model = model.to(memory_format=torch.channels_last)
@@ -334,9 +358,14 @@ def main() -> None:
     assets_dir.mkdir(parents=True, exist_ok=True)
 
     probs, labels, filepaths = infer_subset(model, dataset, test_indices, device)
-    preds = probs.argmax(axis=1)
-    patch_acc = round(100.0 * float((preds == labels).mean()), 2)
-    patch_f1 = round(100.0 * float(f1_score(labels, preds, average="macro", zero_division=0)), 2)
+    if len(labels) == 0:
+        preds = np.empty((0,), dtype=np.int64)
+        patch_acc = 0.0
+        patch_f1 = 0.0
+    else:
+        preds = probs.argmax(axis=1)
+        patch_acc = round(100.0 * float((preds == labels).mean()), 2)
+        patch_f1 = round(100.0 * float(f1_score(labels, preds, average="macro", zero_division=0)), 2)
     ece = compute_ece(probs, labels, n_bins=15)
     page_metrics = aggregate_page_predictions(filepaths, probs, labels)
 

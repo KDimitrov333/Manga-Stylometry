@@ -1,5 +1,7 @@
+import contextlib
 import json
 import os
+import tempfile
 
 import cv2
 import numpy as np
@@ -51,9 +53,50 @@ def save_log(log):
         json.dump(log, f, indent=2)
 
 
+def _sanitize_chapter_num(chapter_num):
+    sanitized = str(chapter_num).replace("/", "-").replace("\\", "-").replace("\x00", "")
+    while ".." in sanitized:
+        sanitized = sanitized.replace("..", "-")
+    return sanitized.strip() or "unknown"
+
+
+def _atomic_write_bytes(path, data):
+    parent_dir = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=parent_dir, prefix=".tmp_", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _recompute_stats(log):
+    total_downloaded = 0
+    total_filtered = 0
+    total_failed = 0
+    for entry in log.get("chapters", {}).values():
+        if "pages_saved" in entry or "pages_filtered" in entry or "pages_failed" in entry:
+            total_downloaded += entry.get("pages_saved", 0)
+            total_filtered += entry.get("pages_filtered", 0)
+            total_failed += entry.get("pages_failed", 0)
+        elif entry.get("status") == "failed":
+            total_failed += 1
+    log["stats"] = {
+        "total_downloaded": total_downloaded,
+        "total_filtered": total_filtered,
+        "total_failed": total_failed,
+    }
+
+
 def download_chapter(client, chapter_info, chapter_dir, log):
     chapter_id = chapter_info["id"]
     chapter_num = chapter_info["chapter_num"]
+    safe_chapter_num = _sanitize_chapter_num(chapter_num)
 
     if is_chapter_complete(chapter_id, log):
         return
@@ -64,21 +107,21 @@ def download_chapter(client, chapter_info, chapter_dir, log):
     data = client.get(f"/at-home/server/{chapter_id}")
     if not data or not isinstance(data, dict):
         log["chapters"][chapter_id] = {"status": "failed", "reason": "at-home server error"}
-        log["stats"]["total_failed"] += 1
+        _recompute_stats(log)
         return
 
     base_url = data.get("baseUrl")
     chapter_data = data.get("chapter")
     if not isinstance(base_url, str) or not base_url.strip() or not isinstance(chapter_data, dict):
         log["chapters"][chapter_id] = {"status": "failed", "reason": "malformed at-home server response"}
-        log["stats"]["total_failed"] += 1
+        _recompute_stats(log)
         return
 
     chapter_hash = chapter_data.get("hash")
     filenames = chapter_data.get("data")
     if not isinstance(chapter_hash, str) or not chapter_hash.strip() or not isinstance(filenames, list):
         log["chapters"][chapter_id] = {"status": "failed", "reason": "malformed at-home server response"}
-        log["stats"]["total_failed"] += 1
+        _recompute_stats(log)
         return
 
     pages_saved = 0
@@ -87,9 +130,9 @@ def download_chapter(client, chapter_info, chapter_dir, log):
 
     for page_idx, filename in enumerate(filenames):
         ext = os.path.splitext(filename)[1] or ".png"
-        out_path = os.path.join(chapter_dir, f"{chapter_num}_{page_idx:03d}{ext}")
+        out_path = os.path.join(chapter_dir, f"{safe_chapter_num}_{page_idx:03d}{ext}")
 
-        if os.path.exists(out_path):
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
             pages_saved += 1
             continue
 
@@ -116,9 +159,8 @@ def download_chapter(client, chapter_info, chapter_dir, log):
             pages_filtered += 1
             continue
 
-        # Write image to disk
-        with open(out_path, "wb") as f:
-            f.write(img_bytes)
+        # Write image to disk atomically so interrupted runs never leave truncated pages
+        _atomic_write_bytes(out_path, img_bytes)
         pages_saved += 1
 
     if pages_failed == 0:
@@ -134,9 +176,7 @@ def download_chapter(client, chapter_info, chapter_dir, log):
         "pages_filtered": pages_filtered,
         "pages_failed": pages_failed,
     }
-    log["stats"]["total_downloaded"] += pages_saved
-    log["stats"]["total_filtered"] += pages_filtered
-    log["stats"]["total_failed"] += pages_failed
+    _recompute_stats(log)
 
     print(f"    Ch {chapter_num}: saved={pages_saved}, filtered={pages_filtered}, failed={pages_failed}")
 
