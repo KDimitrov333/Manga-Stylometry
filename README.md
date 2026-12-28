@@ -203,7 +203,6 @@ Originally developed as an AUBG Deep Learning research project and substantially
   author = {Dimitrov, Kaloyan},
   title = {Manga-Stylometry: Cross-Series Authorship Attribution, Low-Pass Ablation, and Assistant-Attribution Auditing},
   year = {2026},
-  institution = {American University in Bulgaria / ILLC, University of Amsterdam},
   url = {https://github.com/KDimitrov333/Manga-Stylometry}
 }
 ```

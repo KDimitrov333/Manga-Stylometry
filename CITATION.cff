@@ -3,10 +3,9 @@ message: "If you use this software or research in academic or technical work, pl
 authors:
   - family-names: Dimitrov
     given-names: Kaloyan
-    affiliation: "ILLC, University of Amsterdam"
-title: "Manga-Stylometry: High-Frequency Spatial Stylometry for Manga Authorship Attribution"
-version: 1.0.0
-date-released: 2026-05-16
+title: "Manga-Stylometry: Cross-Series Authorship Attribution, Low-Pass Ablation, and Assistant-Attribution Auditing"
+version: 2.0.0
+date-released: 2026-12-27
 url: "https://github.com/KDimitrov333/Manga-Stylometry"
 license: MIT
 keywords:
@@ -14,6 +13,8 @@ keywords:
   - "stylometry"
   - "pytorch"
   - "cnn"
-  - "resnet"
+  - "fft"
+  - "grad-cam"
+  - "safetensors"
   - "ablation-study"
   - "manga"
